@@ -1,0 +1,283 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  PQC Workshop foundation. The firmware bucket, the firmware-builder ECR repository and
+  the CodeBuild project that builds the firmware-builder image. Deployed FIRST, on its
+  own, so the firmware image (the longest single build, about 11 minutes) can run while
+  the master stack is still creating. Nothing here depends on the other stacks.
+  Deploy order and teardown order are handled by cloudformation/deploy-workshop.sh and
+  teardown-workshop.sh; the device-builder stack refuses to create without
+  /pqc-workshop/foundation/ready, which this stack writes.
+Parameters:
+  FirmwareBucketName:
+    Type: String
+    Description: S3 bucket name prefix for compiled firmware artifacts
+    Default: pqc-workshop-firmware
+Resources:
+  BuildImageRepository:
+    Type: AWS::ECR::Repository
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: "workshop depends on fixed resource names referenced across stacks/scripts"
+      checkov:
+        skip:
+          - id: CKV_AWS_51
+            comment: "deploy re-pushes latest tag; immutability would break idempotent redeploy"
+          - id: CKV_AWS_136
+            comment: "default AES256 ECR encryption"
+    Properties:
+      RepositoryName: pqc-workshop-firmware-builder
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"selection":{"tagStatus":"untagged","countType":"sinceImagePushed","countUnit":"days","countNumber":30},"action":{"type":"expire"}}]}
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Permissions boundary for every role the workshop templates create
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Each role keeps its own scoped policy; this boundary is the ceiling on top of
+  # it (the effective permissions are the intersection). It allows only the
+  # services the workshop's roles use, and no IAM except passing a workshop role
+  # to SSM (the hybrid activation), so a role the deploy creates can never grant
+  # itself or anything else more access. The deploy roles (installer pipeline,
+  # operator IDE) may create or change a pqc-workshop-* role only when this
+  # boundary is attached (iam:PermissionsBoundary condition). The
+  # aws:PrincipalAccount condition keeps it to principals of this account.
+  # Deployed in the foundation stack so it exists before the master stack
+  # creates any role. Its name is fixed: the templates and the deploy roles
+  # build its ARN with !Sub.
+  WorkshopRoleBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: pqc-workshop-role-boundary
+      Description: Permissions boundary for every role the PQC workshop templates create.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: WorkshopServicesOnly
+            Effect: Allow
+            Action:
+              - acm-pca:*
+              - appsync:*
+              - cloudfront:*
+              - cloudwatch:*
+              - codebuild:*
+              - dynamodb:*
+              - ec2messages:*
+              - ecr:*
+              - events:*
+              - execute-api:*
+              - iot:*
+              - kms:*
+              - lambda:*
+              - logs:*
+              - s3:*
+              - secretsmanager:*
+              - ssm:*
+              - ssmmessages:*
+              - states:*
+              - xray:*
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:PrincipalAccount: !Ref AWS::AccountId
+          - Sid: PassOnlyWorkshopRolesToSsm
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pqc-workshop-*'
+            Condition:
+              StringEquals:
+                iam:PassedToService: ssm.amazonaws.com
+          - Sid: DenyCredentialMinting
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:CreateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:CreateServiceSpecificCredential
+              - iam:ResetServiceSpecificCredential
+            Resource: '*'
+  # ═══════════════════════════════════════════════════════════════════════════
+  # CodeBuild — Image Builder (one-time, builds Docker image with toolchain)
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  ImageBuilderRole:
+    Type: AWS::IAM::Role
+    # Checkov passes this role with no suppression. Why Resource "*" remains: ecr:GetAuthorizationToken does
+    # not support resource-level scoping and requires Resource:'*' (logs are now scoped to the CodeBuild log
+    # group) See https://docs.aws.amazon.com/service-authorization/latest/reference/list_ecr.html:
+    # ecr:GetAuthorizationToken has no resource type.
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: "ecr:GetAuthorizationToken does not support resource-level scoping and requires Resource:'*' (logs are now scoped to the CodeBuild log group)"
+          - id: W28
+            reason: "workshop depends on fixed resource names referenced across stacks/scripts"
+    Properties:
+      RoleName: pqc-workshop-image-builder
+      PermissionsBoundary: !Ref WorkshopRoleBoundary
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ImageBuilderPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/pqc-workshop-build-image'
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/pqc-workshop-build-image:*'
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:CompleteLayerUpload
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchGetImage
+                Resource: !GetAtt BuildImageRepository.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt FirmwareBucket.Arn
+                  - !Sub '${FirmwareBucket.Arn}/*'
+              # After pushing the image, the build chains build-shared-firmware.sh:
+              # one firmware build per variant into shared/<version>/.
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !Sub 'arn:aws:codebuild:${AWS::Region}:${AWS::AccountId}:project/pqc-workshop-firmware-build'
+              - Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/pqc-workshop/broker/endpoint'
+
+  ImageBuilderProject:
+    Type: AWS::CodeBuild::Project
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W32
+            reason: "default AWS-managed CodeBuild encryption key"
+    Properties:
+      Name: pqc-workshop-build-image
+      Description: Builds the ESP32 arduino-cli toolchain image, then builds every firmware variant once into shared/<version>/
+      ServiceRole: !GetAtt ImageBuilderRole.Arn
+      Source:
+        Type: S3
+        Location: !Sub '${FirmwareBucketName}-${AWS::AccountId}/source/'
+        BuildSpec: buildspec-image.yml
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: ECR_REPO_URI
+            Value: !Sub '${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/pqc-workshop-firmware-builder'
+          - Name: FIRMWARE_BUCKET
+            Value: !Sub '${FirmwareBucketName}-${AWS::AccountId}'
+          - Name: AWS_DEFAULT_REGION
+            Value: !Ref AWS::Region
+          - Name: FIRMWARE_BUILD_PROJECT
+            Value: pqc-workshop-firmware-build
+      # Image (~10-15 min) + the chained shared firmware builds (~3 min, parallel).
+      TimeoutInMinutes: 45
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # S3 — Firmware Artifact Bucket
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  FirmwareBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W35
+            reason: "workshop sample; access-logging bucket out of scope"
+          - id: W51
+            reason: "workshop sample; access-logging bucket out of scope"
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: "workshop sample; access-logging bucket out of scope"
+    Properties:
+      BucketName: !Sub '${FirmwareBucketName}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+          # Device identity images (identity/<serial>/certs.bin) hold device
+          # private keys. The Builder-Pi deletes each one after flashing; this
+          # is the backstop for any left behind (failed flash, unplugged
+          # device), including old versions in this versioned bucket.
+          - Id: ExpireDeviceIdentity
+            Status: Enabled
+            Prefix: identity/
+            ExpirationInDays: 1
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # DynamoDB — Device Registry
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  # Written last. The device-builder stack takes this as an SSM-typed parameter, so it
+  # fails at creation with a clear message if the foundation stack was not deployed.
+  FoundationReady:
+    Type: AWS::SSM::Parameter
+    DependsOn:
+      - FirmwareBucket
+      - BuildImageRepository
+      - ImageBuilderProject
+    Properties:
+      Name: /pqc-workshop/foundation/ready
+      Type: String
+      Value: ready
+      Description: Set by the foundation stack; read by the device-builder stack.
+Outputs:
+  RoleBoundaryArn:
+    Description: Permissions boundary attached to every role the workshop templates create
+    Value: !Ref WorkshopRoleBoundary
+  FirmwareBucketName:
+    Description: Firmware artifact bucket
+    Value: !Ref FirmwareBucket
+  ImageBuilderProjectName:
+    Description: CodeBuild project that builds the firmware-builder image
+    Value: !Ref ImageBuilderProject

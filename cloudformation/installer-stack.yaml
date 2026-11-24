@@ -1,0 +1,843 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  PQC workshop stand-alone installer. Creates one AWS CodePipeline that deploys the whole cloud side
+  of the workshop (foundation stack, master stack, container images, certificates, broker, dashboard,
+  signed firmware, readiness check) from a source zip in S3, then leaves a Builder-Pi bundle in a
+  bucket. Nothing is fetched from GitHub or any other internet source for the workshop itself, and the
+  pipeline starts as soon as this stack is created, so this stack does not wait for it to finish.
+# ─────────────────────────────────────────────────────────────────────────────
+# Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# One template, two uses:
+#   - Public release: you upload pqc-workshop-src.zip to your own S3 bucket and deploy this template.
+#   - Workshop Studio: the event account supplies the zip from the workshop assets bucket.
+# The WiFi password is generated when this stack is created; only the WiFi name is a parameter.
+#
+# The pipeline runs the scripts that are already in the zip, unchanged. Stages run their actions in
+# parallel wherever the dependency graph allows (see docs/INSTALL.md):
+#   Source -> Foundation -> [Stack | start firmware image] -> [broker image | cert-issuer image | config]
+#          -> [broker certs | signer certs | dashboard | wait firmware image] -> [start broker | firmware]
+#          -> [readiness check | Builder-Pi bundle]
+# The Raspberry Pi is the only part left to do by hand.
+# ─────────────────────────────────────────────────────────────────────────────
+Parameters:
+  SourceBucket:
+    Type: String
+    Description: S3 bucket that holds the workshop source zip (pqc-workshop-src.zip).
+    MinLength: 3
+  SourcePrefix:
+    Type: String
+    Default: ''
+    Description: Optional key prefix of the zip inside the bucket (for example a Workshop Studio assets prefix).
+  SourceKey:
+    Type: String
+    Default: pqc-workshop-src.zip
+    Description: Object key of the source zip, below the prefix.
+  WifiSsid:
+    Type: String
+    Default: reinvent-pqc-iot-wifi
+    AllowedPattern: '^[A-Za-z0-9._ -]{1,32}$'
+    ConstraintDescription: 1 to 32 letters, digits, spaces, dots, dashes or underscores.
+    Description: >
+      Name of the workshop WiFi network the devices join. The Builder-Pi hosts it. Change it only when
+      two environments run their Pis in the same room. The password is not a parameter: it is generated
+      when this stack is created (like the dashboard passcode) and stored in SSM Parameter Store.
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Source}
+        Parameters: [SourceBucket, SourcePrefix, SourceKey]
+      - Label: {default: Workshop WiFi}
+        Parameters: [WifiSsid]
+Resources:
+  # ── What the pipeline is allowed to do ─────────────────────────────────────
+  # The same service-scoped policies the Workshop Studio operator IDE uses (no administrator access,
+  # no IAM users or access keys, IAM and Lambda and similar limited to pqc-workshop-* names).
+  # Roles the deploy creates must carry the pqc-workshop-role-boundary permissions boundary (from the
+  # foundation stack): CreateRole, PutRolePolicy, AttachRolePolicy and UpdateAssumeRolePolicy are allowed
+  # only with it attached, and this role cannot write a new version of the boundary.
+  DeployCorePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'CloudFormation, S3 and IAM for the installer pipeline role'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyCredentialMinting
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:CreateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:CreateServiceSpecificCredential
+              - iam:ResetServiceSpecificCredential
+            Resource: '*'
+          - Sid: CloudFormationWorkshopStacks
+            Effect: Allow
+            Action: cloudformation:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/pqc-workshop*/*'
+              - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/*'
+          - Sid: CloudFormationNoResourceType
+            Effect: Allow
+            Action:
+              - cloudformation:ValidateTemplate
+              - cloudformation:GetTemplateSummary
+              - cloudformation:ListStacks
+            Resource: '*'
+          - Sid: S3WorkshopBuckets
+            Effect: Allow
+            Action: s3:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:s3:::pqc-workshop-*'
+              - !Sub 'arn:${AWS::Partition}:s3:::pqc-workshop-*/*'
+          - Sid: S3NoResourceType
+            Effect: Allow
+            Action: s3:ListAllMyBuckets
+            Resource: '*'
+          # Creating a role, writing its policies or changing its trust policy is
+          # allowed only when the role carries the workshop permissions boundary
+          # (pqc-workshop-role-boundary, created by the foundation stack). A role
+          # made here can therefore never hold more than the boundary allows.
+          - Sid: IamWorkshopRolesWithBoundary
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:PutRolePolicy
+              - iam:UpdateAssumeRolePolicy
+              - iam:PutRolePermissionsBoundary
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pqc-workshop-*'
+            Condition:
+              StringEquals:
+                'iam:PermissionsBoundary': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pqc-workshop-role-boundary'
+          - Sid: IamWorkshopRoles
+            Effect: Allow
+            Action:
+              - iam:DeleteRole
+              - iam:GetRole
+              - iam:UpdateRole
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:DeleteRolePolicy
+              - iam:GetRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:DetachRolePolicy
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pqc-workshop-*'
+          # The boundary policy itself. No CreatePolicyVersion or SetDefaultPolicyVersion,
+          # so this role cannot rewrite the boundary it is held to.
+          - Sid: IamWorkshopRoleBoundaryPolicy
+            Effect: Allow
+            Action:
+              - iam:CreatePolicy
+              - iam:DeletePolicy
+              - iam:GetPolicy
+              - iam:GetPolicyVersion
+              - iam:ListPolicyVersions
+              - iam:DeletePolicyVersion
+              - iam:ListEntitiesForPolicy
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pqc-workshop-role-boundary'
+          - Sid: IamAttachOnlyTheManagedPoliciesTheTemplatesUse
+            Effect: Allow
+            Action: iam:AttachRolePolicy
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pqc-workshop-*'
+            Condition:
+              StringEquals:
+                'iam:PermissionsBoundary': !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pqc-workshop-role-boundary'
+              ArnEquals:
+                'iam:PolicyARN':
+                  - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+                  - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+                  - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy'
+          - Sid: IamPassRoleToWorkshopServices
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/pqc-workshop-*'
+            Condition:
+              StringEquals:
+                'iam:PassedToService':
+                  - lambda.amazonaws.com
+                  - codebuild.amazonaws.com
+                  - states.amazonaws.com
+                  - ecs-tasks.amazonaws.com
+                  - appsync.amazonaws.com
+                  - iot.amazonaws.com
+                  - ssm.amazonaws.com
+                  - cognito-identity.amazonaws.com
+                  - vpc-flow-logs.amazonaws.com
+                  - apigateway.amazonaws.com
+          - Sid: IamServiceLinkedRoles
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/*'
+            Condition:
+              StringEquals:
+                'iam:AWSServiceName':
+                  - ecs.amazonaws.com
+                  - elasticloadbalancing.amazonaws.com
+                  - acm-pca.amazonaws.com
+                  - appsync.amazonaws.com
+          - Sid: IamRoleListNoResourceType
+            Effect: Allow
+            Action:
+              - iam:ListRoles
+              - iam:GetAccountSummary
+            Resource: '*'
+
+  DeployComputePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Lambda, Step Functions, CodeBuild, ECS, ECR and data services for the installer pipeline role'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LambdaWorkshopFunctions
+            Effect: Allow
+            Action: lambda:*
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:pqc-workshop-*'
+          - Sid: StepFunctionsWorkshopMachines
+            Effect: Allow
+            Action: states:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:pqc-workshop-*'
+              - !Sub 'arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:pqc-workshop-*:*'
+          # states:ListStateMachines and appsync:ListGraphqlApis have no resource type in
+          # the Service Authorization Reference (list_awsstepfunctions.html,
+          # list_awsappsync.html), so they need Resource "*". check_setup_status.sh uses
+          # them to find the workshop's state machine and GraphQL API.
+          - Sid: ListCallsWithNoResourceType
+            Effect: Allow
+            Action:
+              - states:ListStateMachines
+              - appsync:ListGraphqlApis
+            Resource: '*'
+            Condition:
+              StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}
+          - Sid: CodeBuildWorkshopProjects
+            Effect: Allow
+            Action: codebuild:*
+            Resource: !Sub 'arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/pqc-workshop-*'
+          - Sid: EcrWorkshopRepositories
+            Effect: Allow
+            Action: ecr:*
+            Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/pqc-workshop-*'
+          - Sid: EcrAuthToken
+            Effect: Allow
+            Action: ecr:GetAuthorizationToken
+            Resource: '*'
+          - Sid: DynamoDbWorkshopTables
+            Effect: Allow
+            Action: dynamodb:*
+            Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/pqc-workshop-*'
+          - Sid: LogsWorkshopGroups
+            Effect: Allow
+            Action: logs:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/pqc-workshop*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/pqc-workshop-*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/pqc-workshop-*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vendedlogs/*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/vpc/pqc-workshop/*'
+          - Sid: LogsNoResourceType
+            Effect: Allow
+            Action: [logs:DescribeLogGroups, logs:CreateLogDelivery, logs:PutResourcePolicy, logs:DescribeResourcePolicies]
+            Resource: '*'
+          - Sid: EventsStepFunctionsManagedRule
+            Effect: Allow
+            Action: [events:PutRule, events:PutTargets, events:DescribeRule, events:DeleteRule, events:RemoveTargets]
+            Resource: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/StepFunctions*'
+          - Sid: SecretsWorkshopSecrets
+            Effect: Allow
+            Action: secretsmanager:*
+            # The broker stack names its 15 secrets pqc-broker/*; the SSM activation Lambda's
+            # secret is iot/<WorkshopInstanceName>/*, created by that Lambda's own role.
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:pqc-workshop*'
+              - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:pqc-broker/*'
+              - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:iot/pqc-workshop-*'
+          - Sid: SecretsNoResourceType
+            Effect: Allow
+            Action: secretsmanager:ListSecrets
+            Resource: '*'
+          - Sid: ApiGatewayWorkshopApis
+            Effect: Allow
+            Action: apigateway:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*'
+          - Sid: AppSyncApis
+            Effect: Allow
+            # Explicit actions, not appsync:*: that includes appsync:CreateApiKey, which Checkov (CKV_AWS_107)
+            # reports as credentials exposure. The dashboard's API, data sources, resolvers and schema need
+            # none of the API-key actions.
+            Action:
+              - appsync:CreateGraphqlApi
+              - appsync:UpdateGraphqlApi
+              - appsync:DeleteGraphqlApi
+              - appsync:GetGraphqlApi
+              - appsync:GetGraphqlApiEnvironmentVariables
+              - appsync:CreateDataSource
+              - appsync:UpdateDataSource
+              - appsync:DeleteDataSource
+              - appsync:GetDataSource
+              - appsync:ListDataSources
+              - appsync:CreateResolver
+              - appsync:UpdateResolver
+              - appsync:DeleteResolver
+              - appsync:GetResolver
+              - appsync:ListResolvers
+              - appsync:StartSchemaCreation
+              - appsync:GetSchemaCreationStatus
+              - appsync:GetIntrospectionSchema
+              - appsync:ListTypes
+              - appsync:GetType
+              - appsync:TagResource
+              - appsync:UntagResource
+              - appsync:ListTagsForResource
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:appsync:${AWS::Region}:${AWS::AccountId}:apis/*'
+              - !Sub 'arn:${AWS::Partition}:appsync:${AWS::Region}:${AWS::AccountId}:apis'
+          - Sid: KmsViaWorkshopServices
+            Effect: Allow
+            Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey, kms:DescribeKey]
+            Resource: '*'
+            Condition:
+              StringEquals:
+                'kms:ViaService':
+                  - !Sub 'ssm.${AWS::Region}.amazonaws.com'
+                  - !Sub 'secretsmanager.${AWS::Region}.amazonaws.com'
+                  - !Sub 's3.${AWS::Region}.amazonaws.com'
+                  - !Sub 'dynamodb.${AWS::Region}.amazonaws.com'
+
+  DeployPlatformPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: 'Network, IoT, certificates, identity, CDN and SSM for the installer pipeline role'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: SsmWorkshopParametersAndDocuments
+            Effect: Allow
+            Action: ssm:*
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/pqc-workshop/*'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/pqc-workshop-*'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:managed-instance/*'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:activation/*'
+          - Sid: SsmNoResourceType
+            Effect: Allow
+            Action: [ssm:DescribeInstanceInformation, ssm:DescribeInstanceProperties, ssm:DescribeParameters, ssm:DescribeActivations,
+                     ssm:CreateActivation, ssm:DeregisterManagedInstance, ssm:GetCommandInvocation, ssm:ListCommandInvocations, ssm:ListCommands]
+            Resource: '*'
+            Condition:
+              StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}
+          - Sid: Ec2AndLoadBalancingNetworkStack
+            Effect: Allow
+            Action: [ec2:*, elasticloadbalancing:*, ecs:*]
+            Resource: '*'
+            Condition:
+              StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}
+          - Sid: IotWorkshopRegistry
+            Effect: Allow
+            Action: iot:*
+            Resource: '*'
+            Condition:
+              StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}
+          - Sid: PrivateCertificateAuthorities
+            Effect: Allow
+            Action: acm-pca:*
+            Resource: !Sub 'arn:${AWS::Partition}:acm-pca:${AWS::Region}:${AWS::AccountId}:certificate-authority/*'
+          - Sid: PrivateCaNoResourceType
+            Effect: Allow
+            Action: [acm-pca:CreateCertificateAuthority, acm-pca:ListCertificateAuthorities]
+            Resource: '*'
+          - Sid: CognitoDashboardIdentity
+            Effect: Allow
+            Action: [cognito-idp:*, cognito-identity:*]
+            Resource: '*'
+            Condition:
+              StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}
+          - Sid: CloudFrontDashboardDistribution
+            Effect: Allow
+            # Explicit actions on this account's distributions and origin access controls, not cloudfront:*
+            # on every resource. The dashboard is one distribution with one origin access control.
+            Action:
+              - cloudfront:CreateDistribution
+              - cloudfront:UpdateDistribution
+              - cloudfront:DeleteDistribution
+              - cloudfront:GetDistribution
+              - cloudfront:GetDistributionConfig
+              - cloudfront:CreateOriginAccessControl
+              - cloudfront:UpdateOriginAccessControl
+              - cloudfront:DeleteOriginAccessControl
+              - cloudfront:GetOriginAccessControl
+              - cloudfront:GetOriginAccessControlConfig
+              - cloudfront:CreateInvalidation
+              - cloudfront:GetInvalidation
+              - cloudfront:ListInvalidations
+              - cloudfront:TagResource
+              - cloudfront:UntagResource
+              - cloudfront:ListTagsForResource
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
+              - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:origin-access-control/*'
+          - Sid: CloudFrontListNoResourceType
+            Effect: Allow
+            # List and read calls that name no single resource.
+            Action:
+              - cloudfront:ListDistributions
+              - cloudfront:ListOriginAccessControls
+              - cloudfront:GetCachePolicy
+              - cloudfront:ListCachePolicies
+              - cloudfront:GetOriginRequestPolicy
+              - cloudfront:ListOriginRequestPolicies
+              - cloudfront:GetResponseHeadersPolicy
+              - cloudfront:ListResponseHeadersPolicies
+            Resource: '*'
+          - Sid: CloudWatchMetricsAndAlarms
+            Effect: Allow
+            Action: cloudwatch:*
+            Resource: '*'
+            Condition:
+              StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}
+          - Sid: WhoAmI
+            Effect: Allow
+            Action: sts:GetCallerIdentity
+            Resource: '*'
+
+  # ── Buckets ────────────────────────────────────────────────────────────────
+  PipelineSourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'pqc-workshop-pipeline-source-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+  PipelineArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'pqc-workshop-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+  PiBundleBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'pqc-workshop-pi-bundle-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+  PipelineSourceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PipelineSourceBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt PipelineSourceBucket.Arn, !Sub '${PipelineSourceBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+  PipelineArtifactBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PipelineArtifactBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt PipelineArtifactBucket.Arn, !Sub '${PipelineArtifactBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+  PiBundleBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PiBundleBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt PiBundleBucket.Arn, !Sub '${PiBundleBucket.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+
+  # ── WiFi password: generated once, when this stack is created ──────────────
+  # Random, 16 letters and digits (a valid WPA2 password). Nobody needs to type it: the Builder-Pi access
+  # point reads it from SSM and each device gets it in its identity at registration. The deploy pipeline
+  # passes it to deploy-workshop.sh, which stores it in SSM (/pqc-workshop/wifi/password). It stays the
+  # same for the life of this stack, so re-running the pipeline keeps the Pi and the devices in step.
+  # The name carries part of this stack's id, so a rebuild never collides with a secret that is still
+  # waiting out its deletion recovery window.
+  WifiBootstrapSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub
+        - 'pqc-workshop-installer-wifi-${Id}'
+        - Id: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+      Description: Workshop WiFi password for the deploy pipeline. The deploy stores it in SSM Parameter Store.
+      GenerateSecretString:
+        PasswordLength: 16
+        ExcludePunctuation: true
+        IncludeSpace: false
+  # ── Copies the source zip into the pipeline's own versioned bucket ─────────
+  # A pipeline S3 source must be a versioned bucket, and the bucket the zip is supplied in need not be.
+  # This function only copies one object (and empties the three buckets above if the stack is deleted).
+  SourceCopierRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole'
+      Policies:
+        - PolicyName: CopySourceZipAndEmptyBuckets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSourceZip
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${SourceBucket}/*'
+              - Sid: WritePipelineBuckets
+                Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject, s3:DeleteObjectVersion, s3:ListBucket, s3:ListBucketVersions]
+                Resource:
+                  - !GetAtt PipelineSourceBucket.Arn
+                  - !Sub '${PipelineSourceBucket.Arn}/*'
+                  - !GetAtt PipelineArtifactBucket.Arn
+                  - !Sub '${PipelineArtifactBucket.Arn}/*'
+                  - !GetAtt PiBundleBucket.Arn
+                  - !Sub '${PiBundleBucket.Arn}/*'
+  SourceCopierFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: pqc-workshop-installer-source-copy
+      Description: Copies the workshop source zip into the installer pipeline's source bucket.
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 300
+      MemorySize: 256
+      Role: !GetAtt SourceCopierRole.Arn
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          s3 = boto3.client('s3')
+          def empty(bucket):
+              for page in s3.get_paginator('list_object_versions').paginate(Bucket=bucket):
+                  objs = [{'Key': v['Key'], 'VersionId': v['VersionId']}
+                          for v in page.get('Versions', []) + page.get('DeleteMarkers', [])]
+                  for i in range(0, len(objs), 1000):
+                      s3.delete_objects(Bucket=bucket, Delete={'Objects': objs[i:i + 1000], 'Quiet': True})
+          def handler(event, context):
+              p = event['ResourceProperties']
+              try:
+                  if event['RequestType'] == 'Delete':
+                      for b in p['EmptyBuckets']:
+                          try:
+                              empty(b)
+                          except Exception as e:
+                              print('could not empty', b, e)
+                  else:
+                      key = '/'.join(x for x in (p['SourcePrefix'].strip('/'), p['SourceKey'].lstrip('/')) if x)
+                      s3.copy_object(Bucket=p['DestBucket'], Key=p['DestKey'],
+                                     CopySource={'Bucket': p['SourceBucket'], 'Key': key})
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+              except Exception as e:
+                  print(e)
+                  ok = event['RequestType'] == 'Delete'
+                  cfnresponse.send(event, context, cfnresponse.SUCCESS if ok else cfnresponse.FAILED, {'Error': str(e)})
+  SourceCopy:
+    Type: Custom::SourceCopy
+    Properties:
+      ServiceToken: !GetAtt SourceCopierFunction.Arn
+      # Fail in minutes, not the default hour, if the function ever cannot answer.
+      ServiceTimeout: 180
+      SourceBucket: !Ref SourceBucket
+      SourcePrefix: !Ref SourcePrefix
+      SourceKey: !Ref SourceKey
+      DestBucket: !Ref PipelineSourceBucket
+      DestKey: pqc-workshop-src.zip
+      EmptyBuckets: [!Ref PipelineSourceBucket, !Ref PipelineArtifactBucket, !Ref PiBundleBucket]
+
+  # ── The pipeline's worker: one CodeBuild project, one step per pipeline action ─
+  PipelineRunnerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: codebuild.amazonaws.com}, Action: 'sts:AssumeRole'}
+      ManagedPolicyArns:
+        - !Ref DeployCorePolicy
+        - !Ref DeployComputePolicy
+        - !Ref DeployPlatformPolicy
+  PipelineRunnerProject:
+    Type: AWS::CodeBuild::Project
+    # The password is referenced by name, so CloudFormation cannot infer that the secret must exist first.
+    DependsOn: WifiBootstrapSecret
+    Properties:
+      Name: pqc-workshop-pipeline-runner
+      Description: Runs one step of the workshop deploy pipeline (STEP selects which).
+      ServiceRole: !GetAtt PipelineRunnerRole.Arn
+      Artifacts: {Type: CODEPIPELINE}
+      TimeoutInMinutes: 60
+      QueuedTimeoutInMinutes: 30
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/standard:7.0
+        EnvironmentVariables:
+          - {Name: CONFIRM_DEPLOY, Type: PLAINTEXT, Value: 'yes'}
+          - {Name: CONFIRM_BUNDLE, Type: PLAINTEXT, Value: 'yes'}
+          - {Name: WORKSHOP_WIFI_SSID, Type: PLAINTEXT, Value: !Ref WifiSsid}
+          - Name: WORKSHOP_WIFI_PASSWORD
+            Type: SECRETS_MANAGER
+            # By name, not ARN: the value is a plain string and the ARN's colons would read as json-key separators.
+            Value: !Sub
+              - 'pqc-workshop-installer-wifi-${Id}'
+              - Id: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref 'AWS::StackId']]]]
+          - {Name: BUNDLE_BUCKET, Type: PLAINTEXT, Value: !Ref PiBundleBucket}
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+          phases:
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  ROOT=$(dirname "$(dirname "$(find . -maxdepth 3 -path '*/cloudformation/deploy-workshop.sh' | head -1)")")
+                  cd "$ROOT"
+                  wait_build() {
+                    local id="$1" label="$2" status
+                    while :; do
+                      status=$(aws codebuild batch-get-builds --ids "$id" --query 'builds[0].buildStatus' --output text)
+                      [ "$status" != "IN_PROGRESS" ] && break
+                      sleep 15
+                    done
+                    echo "$label: $status ($id)"
+                    [ "$status" = "SUCCEEDED" ]
+                  }
+                  run_build() {
+                    local id
+                    id=$(aws codebuild start-build --project-name "$1" --query build.id --output text)
+                    echo "$1 started: $id"
+                    wait_build "$id" "$1"
+                  }
+                  echo "step: $STEP"
+                  case "$STEP" in
+                    foundation)           bash cloudformation/deploy-workshop.sh "$AWS_DEFAULT_REGION" --foundation-only ;;
+                    master-stack)         bash cloudformation/deploy-workshop.sh "$AWS_DEFAULT_REGION" --stack-only ;;
+                    firmware-image-start) id=$(aws codebuild start-build --project-name pqc-workshop-build-image --environment-variables-override name=SKIP_SHARED_FIRMWARE,value=1,type=PLAINTEXT --query build.id --output text); echo "firmware image build started: $id" ;;
+                    firmware-image-wait)  wait_build "$(aws codebuild list-builds-for-project --project-name pqc-workshop-build-image --query 'ids[0]' --output text)" firmware-image ;;
+                    broker-image)         run_build pqc-workshop-broker-image-build ;;
+                    cert-issuer-image)    run_build pqc-workshop-cert-issuer-image-build ;;
+                    publish-config)       bash cloudformation/deploy-workshop.sh "$AWS_DEFAULT_REGION" --publish-only ;;
+                    broker-certs)         run_build pqc-workshop-broker-cert-provisioner ;;
+                    signer-certs)         run_build pqc-workshop-firmware-signer-provisioner ;;
+                    dashboard)            run_build pqc-workshop-dashboard-build ;;
+                    broker-start)         aws ecs update-service --cluster pqc-workshop-broker --service pqc-workshop-broker --desired-count 1 --query service.serviceName --output text ;;
+                    firmware-variants)    bash raw_device_builder/codebuild/build-shared-firmware.sh --wait ;;
+                    readiness-check)      bash check_setup_status.sh --region "$AWS_DEFAULT_REGION" ;;
+                    pi-bundle)
+                      bash raw_device_builder/bundle-for-builder-pi.sh --region "$AWS_DEFAULT_REGION"
+                      aws s3 cp raw_device_builder/builder-pi-bundle.zip "s3://$BUNDLE_BUCKET/builder-pi-bundle.zip" ;;
+                    *) echo "unknown step $STEP"; exit 1 ;;
+                  esac
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: codepipeline.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: RunTheWorkshopPipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadSourceZip
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:GetBucketVersioning, s3:GetBucketLocation]
+                Resource: [!GetAtt PipelineSourceBucket.Arn, !Sub '${PipelineSourceBucket.Arn}/*']
+              - Sid: PipelineArtifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:GetBucketLocation]
+                Resource: [!GetAtt PipelineArtifactBucket.Arn, !Sub '${PipelineArtifactBucket.Arn}/*']
+              - Sid: RunTheRunnerProject
+                Effect: Allow
+                Action: [codebuild:StartBuild, codebuild:BatchGetBuilds, codebuild:StopBuild]
+                Resource: !GetAtt PipelineRunnerProject.Arn
+  # ── The pipeline. Actions with the same RunOrder in a stage run in parallel. ─
+  # Every action's inputs are finished in an earlier stage (checked by ci/tests/test_installer_stack.py
+  # against the dependency graph in ci/scripts/pipeline_stages.py). Creating the pipeline starts a run.
+  DeployPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    DependsOn: SourceCopy
+    Properties:
+      Name: pqc-workshop-deploy
+      PipelineType: V1
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref PipelineArtifactBucket
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: workshop-source-zip
+              ActionTypeId: {Category: Source, Owner: AWS, Provider: S3, Version: '1'}
+              Configuration:
+                S3Bucket: !Ref PipelineSourceBucket
+                S3ObjectKey: pqc-workshop-src.zip
+                PollForSourceChanges: 'false'
+              OutputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+        - Name: Foundation
+          Actions:
+            - Name: foundation
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"foundation","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+        - Name: Stack
+          Actions:
+            - Name: master-stack
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"master-stack","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: firmware-image-start
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"firmware-image-start","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+        - Name: Images
+          Actions:
+            - Name: broker-image
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"broker-image","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: cert-issuer-image
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"cert-issuer-image","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: publish-config
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"publish-config","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+        - Name: Certificates
+          Actions:
+            - Name: broker-certs
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"broker-certs","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: signer-certs
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"signer-certs","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: dashboard
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"dashboard","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: firmware-image-wait
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"firmware-image-wait","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+        - Name: Start
+          Actions:
+            - Name: broker-start
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"broker-start","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: firmware-variants
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"firmware-variants","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+        - Name: Finish
+          Actions:
+            - Name: readiness-check
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"readiness-check","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+            - Name: pi-bundle
+              ActionTypeId: {Category: Build, Owner: AWS, Provider: CodeBuild, Version: '1'}
+              Configuration:
+                ProjectName: !Ref PipelineRunnerProject
+                EnvironmentVariables: '[{"name":"STEP","value":"pi-bundle","type":"PLAINTEXT"}]'
+              InputArtifacts: [{Name: SourceOutput}]
+              RunOrder: 1
+
+Outputs:
+  PipelineName:
+    Description: The deploy pipeline. It is already running. Open it to watch the stages.
+    Value: !Ref DeployPipeline
+  PipelineConsoleURL:
+    Description: Console page for the deploy pipeline.
+    Value: !Sub 'https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${DeployPipeline}/view?region=${AWS::Region}'
+  WifiSsid:
+    Description: Workshop WiFi name (the Builder-Pi hosts it; devices join it).
+    Value: !Ref WifiSsid
+  WifiPasswordCommand:
+    Description: Read the generated workshop WiFi password (it is stored in SSM by the pipeline's publish-config step).
+    Value: !Sub 'aws ssm get-parameter --name /pqc-workshop/wifi/password --with-decryption --query Parameter.Value --output text --region ${AWS::Region}'
+  PiBundleBucket:
+    Description: Bucket that receives builder-pi-bundle.zip when the last pipeline stage has run.
+    Value: !Ref PiBundleBucket
+  PiBundleDownloadCommand:
+    Description: Download the Builder-Pi bundle (it appears when the pipeline has finished).
+    Value: !Sub 'aws s3 cp s3://${PiBundleBucket}/builder-pi-bundle.zip . --region ${AWS::Region}'

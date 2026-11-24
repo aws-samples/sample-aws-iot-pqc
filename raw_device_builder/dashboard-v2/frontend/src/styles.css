@@ -1,0 +1,469 @@
+/* Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved. */
+/* SPDX-License-Identifier: MIT-0 */
+
+/* ─── PQC Workshop Dashboard v2 ───────────────────────────────────────────── */
+
+:root {
+  --bg-primary: #0f172a;
+  --bg-secondary: #1e293b;
+  --bg-card: #1e293b;
+  --text-primary: #e2e8f0;
+  --text-secondary: #94a3b8;
+  --accent-pqc: #10b981;
+  --accent-classical: #f59e0b;
+  --accent-blue: #3b82f6;
+  --accent-red: #ef4444;
+  --border: #334155;
+  --online: #10b981;
+  --offline: #64748b;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  min-height: 100vh;
+}
+
+.app { max-width: 1400px; margin: 0 auto; padding: 20px; }
+
+/* ─── Header ──────────────────────────────────────────────────────────────── */
+
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 24px 32px;
+  background: var(--bg-secondary);
+  border-radius: 12px;
+  margin-bottom: 24px;
+  border: 1px solid var(--border);
+}
+
+header h1 { font-size: 1.5rem; font-weight: 700; }
+header p { color: var(--text-secondary); margin-top: 4px; }
+
+.header-stats { display: flex; gap: 24px; }
+.stat { text-align: center; }
+.stat-value { display: block; font-size: 1.8rem; font-weight: 700; color: var(--accent-blue); }
+.stat-label { font-size: 0.75rem; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.5px; }
+
+/* ─── Message Banner ──────────────────────────────────────────────────────── */
+
+.message-banner {
+  background: var(--bg-secondary);
+  border: 1px solid var(--accent-blue);
+  border-radius: 8px;
+  padding: 12px 20px;
+  margin-bottom: 20px;
+  text-align: center;
+  animation: fadeIn 0.3s ease;
+}
+
+/* ─── Device Grid ─────────────────────────────────────────────────────────── */
+
+.device-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 16px;
+}
+
+.device-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  transition: border-color 0.2s;
+}
+.device-card.online { border-left: 4px solid var(--online); }
+.device-card.offline { border-left: 4px solid var(--offline); opacity: 0.7; }
+.device-card.pqc { border-left-color: var(--accent-pqc); }
+.device-card.classical.online { border-left-color: var(--accent-classical); }
+
+.device-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.device-header h3 { font-size: 1rem; font-weight: 600; flex: 1; }
+
+.status-dot {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--offline);
+}
+.status-dot.online { background: var(--online); animation: pulse 2s infinite; }
+
+.pqc-badge {
+  background: var(--accent-pqc);
+  color: #000;
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.classical-badge {
+  background: var(--accent-classical);
+  color: #000;
+  font-size: 0.65rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.pqc-text { color: var(--accent-pqc); font-weight: 600; }
+.classical-text { color: var(--accent-classical); font-weight: 600; }
+
+/* ─── Firmware signature badge (OTA firmware-signing integrity) ───────────── */
+/* Shows the signature era that protected the running image + a short SHA-256 of
+   the running partition. Post-quantum (ML-DSA) is the goal state (green);
+   classically-signed is calmer (amber); an unsigned factory image is muted. */
+.sig-badge {
+  font-weight: 600;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+.sig-badge.sig-pqc { color: var(--accent-pqc); }
+.sig-badge.sig-classical { color: var(--accent-classical); }
+.sig-badge.sig-unsigned { color: var(--text-secondary); font-weight: 500; }
+.sig-badge .sig-sha {
+  color: var(--text-secondary);
+  font-weight: 400;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.72rem;
+}
+
+/* ─── Metrics Grid ────────────────────────────────────────────────────────── */
+
+.device-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.metric {
+  display: flex;
+  flex-direction: column;      /* label above value — long crypto strings no longer
+                                  collide with the neighbouring column's label */
+  gap: 2px;
+  padding: 6px 10px;
+  background: rgba(255,255,255,0.03);
+  border-radius: 6px;
+  min-width: 0; /* let the grid column shrink instead of being forced wider */
+}
+.metric label { color: var(--text-secondary); font-size: 0.72rem; }
+.metric span {
+  font-size: 0.8rem;
+  font-weight: 500;
+  min-width: 0;
+  overflow-wrap: anywhere;     /* wrap a long value within its cell rather than overflow */
+}
+
+/* Full-width metric row — the firmware-signature badge gets its own line so its
+   long value (algorithm + sha256 chip) never squeezes the neighbouring column. */
+.metric.metric-wide { grid-column: 1 / -1; }
+
+/* ─── Actions ─────────────────────────────────────────────────────────────── */
+
+.device-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.device-actions button {
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s;
+}
+.device-actions button:hover { background: var(--bg-secondary); border-color: var(--accent-blue); }
+
+.migrate-btn { border-color: var(--accent-pqc) !important; }
+.migrate-btn:hover { background: rgba(16, 185, 129, 0.1) !important; }
+.revert-btn { border-color: var(--accent-classical) !important; }
+.revert-btn:hover { background: rgba(245, 158, 11, 0.1) !important; }
+
+/* ─── Firmware flash (variant picker + Flash button) ─────────────────────── */
+
+.device-flash {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.flash-current {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+.flash-current strong { color: var(--text-primary); }
+
+.flash-controls {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.variant-picker {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.variant-picker:focus { outline: none; border-color: var(--accent-blue); }
+.variant-picker:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* The Flash button reuses .migrate-btn colours but is no longer inside
+   .device-actions, so it needs the base button styling here. */
+.device-flash .migrate-btn {
+  flex: 0 0 auto;
+  background: var(--bg-primary);
+  border: 1px solid var(--accent-pqc);
+  color: var(--text-primary);
+  padding: 6px 14px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s;
+}
+.device-flash .migrate-btn:hover:not(:disabled) { background: rgba(16, 185, 129, 0.1); }
+.device-flash .migrate-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ─── Log Panel ───────────────────────────────────────────────────────────── */
+
+.log-overlay {
+  position: fixed;
+  top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(0,0,0,0.7);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.log-panel {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  width: 90%;
+  max-width: 900px;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.log-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.log-header h3 { font-size: 1rem; }
+.log-header button {
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 1.2rem;
+  cursor: pointer;
+}
+
+.log-body {
+  overflow-y: auto;
+  padding: 12px;
+  flex: 1;
+}
+
+.log-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.75rem;
+}
+.log-table th {
+  text-align: left;
+  padding: 6px 8px;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border);
+}
+.log-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(51,65,85,0.3);
+  vertical-align: top;
+}
+.log-table .topic { color: var(--accent-blue); font-family: monospace; }
+.log-table .payload { color: var(--text-secondary); font-family: monospace; font-size: 0.7rem; max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
+.log-table tr.inbound td:first-child { border-left: 2px solid var(--accent-blue); }
+.log-table tr.outbound td:first-child { border-left: 2px solid var(--accent-classical); }
+
+/* ─── States ──────────────────────────────────────────────────────────────── */
+
+.loading-state, .empty-state {
+  text-align: center;
+  padding: 60px 20px;
+  color: var(--text-secondary);
+}
+.empty-state h2 { color: var(--text-primary); margin-bottom: 8px; }
+
+/* ─── Footer ──────────────────────────────────────────────────────────────── */
+
+footer {
+  text-align: center;
+  padding: 24px;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+
+/* ─── Animations ──────────────────────────────────────────────────────────── */
+
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+
+/* ─── Responsive ──────────────────────────────────────────────────────────── */
+
+@media (max-width: 768px) {
+  header { flex-direction: column; gap: 16px; }
+  .device-grid { grid-template-columns: 1fr; }
+  .device-metrics { grid-template-columns: 1fr; }
+}
+
+/* ─── PQC migration progress ──────────────────────────────────────────────── */
+
+.migrate-btn.migrating {
+  cursor: default;
+  opacity: 0.85;
+  animation: pulse 1.5s ease-in-out infinite;
+}
+.migrate-btn.migrating:hover { background: var(--bg-secondary); }
+
+.spinner {
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-right: 0.35em;
+  vertical-align: -0.1em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.migration-error {
+  margin-top: 0.5rem;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.8rem;
+  color: var(--accent-classical, #f59e0b);
+  background: rgba(245, 158, 11, 0.08);
+  border-radius: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ─── Sign-in (workshop passcode) ─────────────────────────────────────────── */
+.login-page {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+}
+.login-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 420px;
+  padding: 32px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.login-card h1 { font-size: 1.3rem; font-weight: 700; }
+.login-hint { color: var(--text-secondary); margin-bottom: 8px; }
+.login-card label { font-size: 0.85rem; color: var(--text-secondary); }
+.passcode-input,
+.serial-input {
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 1.4rem;
+  letter-spacing: 0.25em;
+  text-transform: uppercase;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.passcode-input:focus,
+.serial-input:focus {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+.login-card button {
+  padding: 10px 16px;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--accent-blue);
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.login-card button:disabled { opacity: 0.5; cursor: not-allowed; }
+.login-error { color: var(--accent-red); font-size: 0.9rem; }
+
+/* ─── Toolbar: device filter + sign out ───────────────────────────────────── */
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+.view-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.view-toggle button {
+  padding: 8px 14px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  border: none;
+  cursor: pointer;
+}
+.view-toggle button + button { border-left: 1px solid var(--border); }
+.view-toggle button[aria-pressed="true"] { color: var(--text-primary); background: var(--accent-blue); }
+.view-toggle button:focus-visible,
+.signout-btn:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+.my-device { display: flex; align-items: center; gap: 8px; }
+.my-device label { font-size: 0.85rem; color: var(--text-secondary); }
+.serial-input { width: 9.5em; font-size: 1rem; padding: 6px 10px; }
+.signout-btn {
+  margin-left: auto;
+  padding: 8px 14px;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.signout-btn:hover { color: var(--text-primary); border-color: var(--accent-blue); }

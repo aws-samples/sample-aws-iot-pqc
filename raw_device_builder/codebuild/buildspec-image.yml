@@ -1,0 +1,41 @@
+version: 0.2
+
+phases:
+  pre_build:
+    commands:
+      - echo "Logging in to ECR..."
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $(echo $ECR_REPO_URI | cut -d/ -f1)
+      - echo "Downloading build context from S3..."
+      - mkdir -p /tmp/docker-context
+      # Toolchain only. The wolfSSL config and partition table are overlaid per
+      # firmware build by buildspec.yml, so they are not part of this image.
+      - aws s3 cp "s3://$FIRMWARE_BUCKET/source/Dockerfile" /tmp/docker-context/Dockerfile
+  build:
+    commands:
+      - echo "Building firmware-builder Docker image..."
+      - BUILD_TAG=$(date +%Y%m%d-%H%M%S)
+      - docker build -t $ECR_REPO_URI:latest -t $ECR_REPO_URI:$BUILD_TAG /tmp/docker-context/
+      - echo "Build complete"
+  post_build:
+    commands:
+      - echo "Pushing to ECR..."
+      - docker push $ECR_REPO_URI:latest
+      - docker push $ECR_REPO_URI:$BUILD_TAG
+      - echo "Image pushed successfully"
+      # ─── Chain: build every firmware variant once for this deployment ──────
+      # The image carries no device identity, so one signed image per variant
+      # (shared/<version>/) serves every device. Building them here means they
+      # are ready when this build reports SUCCEEDED, and they build in parallel
+      # with Builder-Pi provisioning (workshop 99.4 / 99.6). Skipped if the image
+      # build itself failed (post_build runs either way).
+      - |
+        if [ "${SKIP_SHARED_FIRMWARE:-0}" = "1" ]; then
+          echo "SKIP_SHARED_FIRMWARE=1: image only; the deploy pipeline builds the variants."
+        elif [ "${CODEBUILD_BUILD_SUCCEEDING}" = "1" ]; then
+          aws s3 cp "s3://$FIRMWARE_BUCKET/source/build-shared-firmware.sh" /tmp/build-shared-firmware.sh
+          aws s3 cp "s3://$FIRMWARE_BUCKET/source/variants.json" /tmp/variants.json
+          bash /tmp/build-shared-firmware.sh --region "$AWS_DEFAULT_REGION" \
+            --variants-file /tmp/variants.json --wait
+        else
+          echo "Image build failed; not building shared firmware."
+        fi

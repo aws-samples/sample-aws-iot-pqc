@@ -1,0 +1,98 @@
+# Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# checkov:skip=CKV_DOCKER_3:short-lived CodeBuild firmware-builder image; CodeBuild runs the build as its own user, no long-running process to drop privileges for
+# checkov:skip=CKV_DOCKER_2:short-lived build container, no long-running service to health-check
+FROM public.ecr.aws/ubuntu/ubuntu:22.04
+
+# Avoid interactive prompts
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Fail piped RUN steps if any stage of the pipe fails (e.g. curl ... | sh).
+# Ubuntu base ships bash, so a pipefail-enabled bash shell is available.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Install system dependencies
+# (build-essential/perl/wget added to compile OpenSSL 3.5 from source below)
+# nosemgrep: remove-package-cache -- false positive: this RUN cleans the apt cache in-layer (rm -rf /var/lib/apt/lists/* on its last line)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip curl git ca-certificates unzip \
+    build-essential perl wget \
+    && rm -rf /var/lib/apt/lists/*
+
+# ─── OpenSSL 3.5 (for post-quantum ML-DSA-44 OTA signing) ────────────────────
+# Ubuntu 22.04 ships OpenSSL 3.0.2, which has NO ML-DSA support. The firmware
+# build signs ML-DSA-era OTA images with `openssl pkeyutl -sign -rawin`, which
+# needs OpenSSL >= 3.5 (ML-DSA is native there, no oqs-provider). It is
+# installed into /opt/openssl-3.5 so the system OpenSSL 3.0.2 (used by the OS,
+# AWS CLI, etc.) is left untouched. The build no longer issues device certs:
+# that moved to the device-identity job (shared cert-issuer image).
+ARG OPENSSL_VERSION=3.5.8
+RUN wget -q "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -O /tmp/openssl.tar.gz \
+    && mkdir -p /tmp/openssl-src \
+    && tar -xzf /tmp/openssl.tar.gz -C /tmp/openssl-src --strip-components=1 \
+    && cd /tmp/openssl-src \
+    && ./Configure --prefix=/opt/openssl-3.5 --openssldir=/opt/openssl-3.5/ssl \
+        --libdir=lib no-shared no-docs \
+    && make -j"$(nproc)" \
+    && make install_sw \
+    # install_sw does NOT install the default openssl.cnf, but `openssl req`
+    # needs one — provide a minimal config at the configured openssldir so CSR
+    # generation works.
+    && mkdir -p /opt/openssl-3.5/ssl \
+    && printf '[req]\ndistinguished_name = dn\n[dn]\n' > /opt/openssl-3.5/ssl/openssl.cnf \
+    && rm -rf /tmp/openssl-src /tmp/openssl.tar.gz \
+    && /opt/openssl-3.5/bin/openssl version \
+    # Fail the image build if this OpenSSL cannot do ML-DSA-44 end to end
+    # (key + CSR — the CSR step is what needs openssl.cnf).
+    && /opt/openssl-3.5/bin/openssl genpkey -algorithm ML-DSA-44 -out /tmp/_mldsa_probe.key \
+    && /opt/openssl-3.5/bin/openssl req -new -key /tmp/_mldsa_probe.key -out /tmp/_mldsa_probe.csr -subj "/CN=probe" \
+    && rm -f /tmp/_mldsa_probe.key /tmp/_mldsa_probe.csr \
+    && echo "OpenSSL 3.5 with ML-DSA-44 verified (key + CSR)"
+
+# Install AWS CLI v2
+RUN curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip \
+    && unzip -q /tmp/awscliv2.zip -d /tmp \
+    && /tmp/aws/install \
+    && rm -rf /tmp/aws /tmp/awscliv2.zip
+
+# Install esptool (for partition table generation and flashing reference).
+RUN pip3 install --no-cache-dir esptool
+
+# Install arduino-cli
+RUN curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+
+# Configure arduino-cli with ESP32 board package
+RUN arduino-cli config init \
+    && arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json \
+    && arduino-cli core update-index \
+    && arduino-cli core install esp32:esp32@3.3.10
+
+# Install required libraries
+# wolfSSL is pinned: the firmware relies on the 5.8.x ML-DSA API names
+# (wc_dilithium_*, incl. wc_dilithium_make_key_from_seed for the NVS identity
+# seed), which 5.9.x renamed to wc_MlDsaKey_*. Bump deliberately and re-test.
+# MQTT (256dpi arduino-mqtt, used by the sketches) and PubSubClient are pinned
+# too so a library release cannot change a firmware build behind our back.
+RUN arduino-cli lib install "wolfssl@5.8.4" \
+    && arduino-cli lib install "MQTT@2.5.3" \
+    && arduino-cli lib install "PubSubClient@2.8"
+
+# NOT baked in here (by design): the wolfSSL user_settings.h
+# (wolfssl_user_settings_arduino.h) and the pqc_workshop partition table. They
+# are firmware SOURCE, not toolchain: buildspec.yml downloads them from the
+# firmware bucket's source/ prefix and overlays them into the library / board
+# package right before each compile (wolfSSL is compiled from source on every
+# build, so the result is identical). Changing either therefore needs only
+# `deploy-workshop.sh --stage-only` + build-shared-firmware.sh, not an image
+# rebuild. This image holds only the pinned, versioned tools.
+
+# Fail the image build if the overlay targets buildspec.yml relies on move.
+RUN test -d /root/Arduino/libraries/wolfssl/src \
+    && test -d /root/.arduino15/packages/esp32/hardware/esp32/3.3.10/tools/partitions \
+    && echo "Overlay targets present (wolfssl/src, esp32 tools/partitions)"
+
+# Verify installation
+RUN arduino-cli core list && arduino-cli lib list && esptool.py version
+
+WORKDIR /build

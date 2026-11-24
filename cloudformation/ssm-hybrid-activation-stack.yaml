@@ -1,0 +1,1092 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  PQC Workshop — SSM Hybrid Activation for Raspberry Pi.
+  
+  Creates the IAM role, SSM hybrid activation, and stores the activation
+  credentials in Secrets Manager for use on the Raspberry Pi.
+  
+  Once deployed, retrieve the activation credentials and run the SSM agent
+  setup script on the Pi:
+    ./setup-ssm-agent.sh <aws-region> <stack-name>
+
+Parameters:
+  WorkshopInstanceName:
+    Type: String
+    Default: pqc-workshop-broker
+    Description: >
+      Base name used for SSM hybrid activation resource naming (role, activation
+      Lambda, and the activation secret). Formerly GreengrassThingName.
+
+  RegistrationLimit:
+    Type: Number
+    Default: 5
+    Description: >
+      Maximum number of on-premises instances that can register with this
+      activation. Set higher if you have multiple Raspberry Pis.
+    MinValue: 1
+    MaxValue: 100
+
+  ActivationExpirationDays:
+    Type: Number
+    Default: 7
+    Description: >
+      Number of days the activation remains valid. After expiry, new
+      registrations are rejected (already registered instances continue working).
+    MinValue: 1
+    MaxValue: 30
+
+Resources:
+
+  # ─── IAM Role for SSM Managed Instances ────────────────────────────────────
+  # This role is assumed by the SSM agent on the Raspberry Pi.
+  SSMManagedInstanceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W28
+            reason: "Workshop depends on fixed resource names referenced across stacks/scripts."
+    Properties:
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pqc-workshop-role-boundary'
+      RoleName: !Sub '${WorkshopInstanceName}-ssm-role'
+      Description: >
+        Role assumed by the Raspberry Pi SSM agent for Systems Manager
+        hybrid activation (PQC workshop).
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ssm.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Core SSM agent functionality (Session Manager, Run Command, Inventory)
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        # Allow the Pi to read its own workshop secrets from Secrets Manager
+        # (e.g. the SSM activation credentials).
+        - PolicyName: ReadWorkshopSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:iot/${WorkshopInstanceName}/*'
+              # iot:DescribeEndpoint has no resource type in the Service Authorization
+              # Reference (https://docs.aws.amazon.com/service-authorization/latest/reference/list_iot.html).
+              - Effect: Allow
+                Action:
+                  - iot:DescribeEndpoint
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref 'AWS::Region'
+        # Allow the Pi to query AWS resources for setup verification and status checks
+        - PolicyName: WorkshopReadOnlyChecks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - iot:DescribeThing
+                  - iot:ListThingPrincipals
+                Resource: !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:thing/*'
+              - Effect: Allow
+                Action:
+                  - iot:GetPolicy
+                Resource: !Sub 'arn:aws:iot:${AWS::Region}:${AWS::AccountId}:policy/*'
+              # iot:DescribeEndpoint and iot:ListThings have no resource type
+              # (https://docs.aws.amazon.com/service-authorization/latest/reference/list_iot.html). sts:GetCallerIdentity needs no permission, so it is not granted.
+              - Effect: Allow
+                Action:
+                  - iot:DescribeEndpoint
+                  - iot:ListThings
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref 'AWS::Region'
+        # Allow the Pi to push Mosquitto broker logs to CloudWatch
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/pqc-workshop/*'
+      Tags:
+        - Key: Workshop
+          Value: pqc-reinvent
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # NOTE: the builder-Pi SSM managed-instance role (pqc-workshop-builder-pi-ssm)
+  # is NOT defined here — it is created + owned by the device-builder stack
+  # (BuilderPiSsmRole), which already grants everything the Pi needs (SSM
+  # parameter reads, KMS decrypt for the WiFi SecureString, S3 firmware pulls,
+  # builder API access, CloudWatch, DynamoDB registry reads) scoped tightly to
+  # that stack's own resources. The bundler references it by name when minting
+  # the activation. Defining a second same-named role here would collide on a
+  # from-scratch deploy (duplicate RoleName -> early-validation failure), so the
+  # documents below simply run on whatever instance registered with that role.
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # SSM Documents — Builder-Pi provisioning (replaces on-Pi setup-builder-pi.sh)
+  # ═══════════════════════════════════════════════════════════════════════════
+  # The builder-Pi used to be provisioned by a big self-contained shell script
+  # (setup-builder-pi.sh) that the operator ran under sudo from the bundle. That
+  # was fragile (a mid-script failure under `set -e` silently killed the rest,
+  # with no captured output — see the $HOME-unset abort during the pqc-a rebuild)
+  # and left the GUI service disabled (manual start). These three Run Command
+  # documents replace it. They run as root via SSM (consistent env — no operator
+  # shell/$HOME/sudo variance), capture every step's stdout/stderr/exit to SSM +
+  # CloudWatch, and each is independently re-runnable so a failure retries in
+  # isolation.
+  #
+  # The Pi does NOT compile firmware (the cloud builds shared images + per-device
+  # identity images; the Pi only lists USB ports with pyserial and flashes with
+  # esptool), so there is no arduino-cli / ESP32 core / library install.
+  #
+  # Split (run in this order by setup-builder-pi-remote.sh):
+  #   1. install-base      — apt: AWS CLI, python3 + pip, curl, udev (fast)
+  #   2. deploy-app        — fetch the app from S3, pip deps, config.json from SSM
+  #   3. configure-service — udev, systemd (enable --now = auto-start), CloudWatch
+  #   4. configure-wifi-ap — the venue 2.4 GHz AP
+  #
+  # Self-contained: each doc reads what it needs from SSM Parameter Store
+  # (/pqc-workshop/*), so it works when run standalone from the console, not just
+  # from the orchestrator. The app source + assets are staged to the firmware
+  # bucket by deploy-workshop.sh; the docs fetch them (no more "files next to the
+  # script"). Logs go to /var/log/workshop-builder/*.log (shipped to CloudWatch
+  # by the configure-service doc).
+
+  # ─── Document 1: install-base (the few system packages the Pi needs) ───────
+  # A fresh Raspberry Pi OS does NOT ship the AWS CLI, but deploy-app needs it
+  # (S3 fetch of the app tarball + SSM parameter reads). Also python3 + pip (the
+  # GUI / workshop-builder CLI and their pip deps, incl. esptool + pyserial),
+  # curl (CloudWatch agent download) and udev (ESP32 USB permissions). The
+  # orchestrator runs it FIRST. Logical id / output name keep the historical
+  # "Awscli" so stack outputs and scripts stay stable. Auto-named (no fixed
+  # Name) so its content can be updated in place.
+  InstallAwscliDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      DocumentFormat: YAML
+      TargetType: /
+      Content:
+        schemaVersion: '2.2'
+        description: >
+          Install the builder-Pi base packages (apt): AWS CLI, python3 + pip,
+          curl, ca-certificates, udev. Prerequisite for deploy-app and
+          configure-service. Idempotent.
+        mainSteps:
+          - action: aws:runShellScript
+            name: installAwscli
+            inputs:
+              timeoutSeconds: '600'
+              runCommand:
+                - |
+                  #!/bin/bash
+                  set -uo pipefail
+                  exec > >(tee -a /var/log/workshop-builder/install-awscli.log) 2>&1
+                  mkdir -p /var/log/workshop-builder
+                  echo "=== install-awscli $(date -u +%FT%TZ) ==="
+                  export DEBIAN_FRONTEND=noninteractive
+                  # python3-venv: deploy-app installs the app's locked deps into
+                  # its own virtualenv, leaving the system Python (and awscli,
+                  # which needs Debian's urllib3) untouched.
+                  # nftables: configure-service adds a host firewall rule that
+                  # keeps the GUI's port off every non-loopback interface.
+                  PKGS="awscli python3 python3-pip python3-venv nftables curl ca-certificates udev"
+                  MISSING=""
+                  for p in $PKGS; do
+                      dpkg -s "$p" >/dev/null 2>&1 || MISSING="$MISSING $p"
+                  done
+                  if [ -n "$MISSING" ]; then
+                      echo "Installing:$MISSING"
+                      apt-get update -qq || true
+                      apt-get install -y --no-install-recommends $MISSING 2>&1 | tail -3
+                  else
+                      echo "Base packages already installed"
+                  fi
+                  for c in aws python3 pip3 curl; do
+                      command -v "$c" >/dev/null 2>&1 || { echo "ERROR: $c not on PATH after install."; exit 1; }
+                  done
+                  echo "AWS CLI: $(aws --version 2>&1)"
+                  echo "Python:  $(python3 --version 2>&1)"
+                  echo "=== install-base OK ==="
+      Tags:
+        - Key: Workshop
+          Value: pqc-reinvent
+
+  # ─── Document 2: deploy the app + assets (fetched from S3), write config ────
+  # Auto-named (no fixed Name) so content updates don't require replacement.
+  DeployAppDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      DocumentFormat: YAML
+      TargetType: /
+      Content:
+        schemaVersion: '2.2'
+        description: >
+          Deploy the builder-Pi GUI app (pulled from the firmware S3 bucket, not
+          baked into a bundle), install its Python deps + the workshop-builder
+          CLI, and materialize config.json from SSM Parameter Store. Re-run to
+          refresh the app to the latest staged version.
+        parameters:
+          FirmwareBucket:
+            type: String
+            description: >
+              Firmware S3 bucket holding builder-pi/ assets. Leave empty to
+              resolve from SSM (/pqc-workshop/builder-pi/firmwareBucket).
+            default: ''
+        mainSteps:
+          - action: aws:runShellScript
+            name: deployApp
+            inputs:
+              timeoutSeconds: '900'
+              runCommand:
+                - |
+                  #!/bin/bash
+                  set -uo pipefail
+                  exec > >(tee -a /var/log/workshop-builder/deploy-app.log) 2>&1
+                  echo "=== deploy-app $(date -u +%FT%TZ) ==="
+
+                  INSTALL_DIR="/opt/pqc-workshop"
+                  APP_DIR="$INSTALL_DIR/builder-app"
+                  mkdir -p "$APP_DIR" /var/log/workshop-builder
+                  rc=0
+
+                  # Region: from SSM registration, else the instance's configured
+                  # region, else us-east-1. Needed for the aws CLI + config.json.
+                  REGION=$(cat /var/lib/amazon/ssm/registration 2>/dev/null \
+                      | python3 -c "import sys,json;print(json.load(sys.stdin).get('Region',''))" 2>/dev/null)
+                  [ -z "$REGION" ] && REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+                  export AWS_DEFAULT_REGION="$REGION"
+
+                  ssm_param() { aws ssm get-parameter --name "$1" \
+                      --query 'Parameter.Value' --output text --region "$REGION" 2>/dev/null; }
+
+                  # Resolve the firmware bucket: doc parameter wins, else SSM,
+                  # else derive from the account id.
+                  FW_BUCKET="{{ FirmwareBucket }}"
+                  if [ -z "$FW_BUCKET" ]; then
+                      FW_BUCKET=$(ssm_param /pqc-workshop/builder-pi/firmwareBucket)
+                  fi
+                  if [ -z "$FW_BUCKET" ] || [ "$FW_BUCKET" = "None" ]; then
+                      ACCT=$(aws sts get-caller-identity --query Account --output text 2>/dev/null)
+                      FW_BUCKET="pqc-workshop-firmware-${ACCT}"
+                  fi
+                  echo "Firmware bucket: $FW_BUCKET"
+                  S3_PREFIX="s3://${FW_BUCKET}/builder-pi"
+
+                  echo "[1/3] Fetching + unpacking the app tarball..."
+                  TMP=$(mktemp -d)
+                  if aws s3 cp "$S3_PREFIX/app.tgz" "$TMP/app.tgz" --region "$REGION"; then
+                      # Clear the app dir but keep an existing config.json if the
+                      # tarball doesn't carry one (config is written below anyway).
+                      rm -rf "$APP_DIR"/*
+                      tar -xzf "$TMP/app.tgz" -C "$APP_DIR"
+                      echo "      unpacked to $APP_DIR"
+                  else
+                      echo "ERROR: could not fetch $S3_PREFIX/app.tgz"
+                      rc=1
+                  fi
+                  rm -rf "$TMP"
+
+                  # The Pi no longer compiles firmware, so it needs no ESP32
+                  # core, libraries, partition table or wolfSSL config. Remove
+                  # what an older provisioning installed (~7 GB on the SD card).
+                  if [ -d "$INSTALL_DIR/arduino-data" ] || [ -d "$INSTALL_DIR/arduino-user" ] \
+                     || [ -f "$INSTALL_DIR/arduino-cli.yaml" ] || [ -x /usr/local/bin/arduino-cli ]; then
+                      echo "      removing the old compile toolchain (arduino-data, arduino-user, arduino-cli)"
+                      rm -rf "$INSTALL_DIR/arduino-data" "$INSTALL_DIR/arduino-user" "$INSTALL_DIR/arduino-cli.yaml"
+                      rm -f /usr/local/bin/arduino-cli
+                  fi
+
+                  echo "[2/3] Python deps + workshop-builder CLI..."
+                  # Install EXACTLY the locked, hash-verified dependency set
+                  # (requirements.lock.txt is exported from uv.lock in the app
+                  # tree), so the Pi runs what was CVE-scanned. It goes into a
+                  # dedicated virtualenv: installing it system-wide would
+                  # shadow Debian's python3-urllib3 etc., which apt's awscli
+                  # (used by every SSM step here) depends on. The CLI is then
+                  # installed with --no-deps so nothing unpinned is pulled in.
+                  VENV="$INSTALL_DIR/venv"
+                  LOCK="$APP_DIR/requirements.lock.txt"
+                  if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c 'import sys' 2>/dev/null; then
+                      rm -rf "$VENV"
+                      python3 -m venv "$VENV" || { echo "      ERROR: python3 -m venv failed (is python3-venv installed? run install-base)"; rc=1; }
+                  fi
+                  if [ ! -f "$LOCK" ]; then
+                      echo "      ERROR: $LOCK missing from app.tgz"
+                      rc=1
+                  elif [ -x "$VENV/bin/pip" ]; then
+                      "$VENV/bin/pip" install --no-cache-dir --disable-pip-version-check \
+                          --require-hashes -r "$LOCK" 2>&1 | tail -8 || rc=1
+                  fi
+                  if [ -f "$APP_DIR/pyproject.toml" ] && [ -x "$VENV/bin/pip" ]; then
+                      "$VENV/bin/pip" install --no-cache-dir --disable-pip-version-check \
+                          --no-deps "$APP_DIR" 2>&1 | tail -3 || rc=1
+                      # Older provisioning pip-installed the CLI system-wide;
+                      # replace it with a link to the venv's entry point.
+                      wb_loc=$(pip3 show workshop-builder 2>/dev/null | sed -n 's/^Location: //p')
+                      case "$wb_loc" in
+                          /usr/local/*) pip3 uninstall -y --break-system-packages workshop-builder >/dev/null 2>&1 || true ;;
+                      esac
+                      ln -sf "$VENV/bin/workshop-builder" /usr/local/bin/workshop-builder
+                      command -v workshop-builder >/dev/null 2>&1 \
+                          && echo "      workshop-builder: $(command -v workshop-builder)" \
+                          || echo "      [WARN] workshop-builder not on PATH"
+                  else
+                      echo "      [WARN] no pyproject.toml in app; skipping CLI install"
+                  fi
+
+                  echo "[3/3] Writing config.json from SSM..."
+                  API_ENDPOINT=$(ssm_param /pqc-workshop/builder-pi/apiEndpoint)
+                  CFG_FW=$(ssm_param /pqc-workshop/builder-pi/firmwareBucket)
+                  [ -z "$CFG_FW" ] || [ "$CFG_FW" = "None" ] && CFG_FW="$FW_BUCKET"
+                  python3 - "$APP_DIR/config.json" "$API_ENDPOINT" "$REGION" "$CFG_FW" <<'PY'
+                  import json, sys
+                  path, api, region, fw = sys.argv[1:5]
+                  cfg = {}
+                  try:
+                      with open(path) as f:
+                          cfg = json.load(f)
+                  except Exception:
+                      pass
+                  if api and api != "None":
+                      cfg["api_endpoint"] = api
+                  cfg["region"] = region
+                  if fw and fw != "None":
+                      cfg["firmware_bucket"] = fw
+                  cfg.setdefault("serial_baud_rate", 115200)
+                  # The GUI always listens on 127.0.0.1:8080 (app.py); drop the
+                  # old bind settings so no config suggests otherwise.
+                  cfg.pop("gui_host", None)
+                  cfg.pop("gui_port", None)
+                  with open(path, "w") as f:
+                      json.dump(cfg, f, indent=2)
+                  print("      config.json:", json.dumps(cfg))
+                  PY
+
+                  if [ "$rc" -ne 0 ]; then
+                      echo "ERROR: deploy-app had failures (rc=$rc); see log above."
+                      exit 1
+                  fi
+
+                  # Load the new code. On an already-provisioned Pi the GUI is
+                  # running and would keep serving the OLD code from memory
+                  # until a reboot. On first provisioning the unit does not
+                  # exist yet; configure-service (next) installs and starts it.
+                  if systemctl list-unit-files pqc-builder-gui.service >/dev/null 2>&1 \
+                     && systemctl cat pqc-builder-gui >/dev/null 2>&1; then
+                      echo "Restarting pqc-builder-gui to load the new app..."
+                      systemctl restart pqc-builder-gui
+                      sleep 3
+                      if systemctl is-active --quiet pqc-builder-gui; then
+                          echo "      pqc-builder-gui active (since $(systemctl show pqc-builder-gui -p ActiveEnterTimestamp --value))"
+                      else
+                          echo "ERROR: pqc-builder-gui failed to restart:"
+                          journalctl -u pqc-builder-gui -n 30 --no-pager
+                          exit 1
+                      fi
+                  fi
+                  echo "=== deploy-app OK ==="
+      Tags:
+        - Key: Workshop
+          Value: pqc-reinvent
+
+  # ─── Document 3: configure the service (udev, systemd auto-start, CloudWatch) ─
+  # Auto-named (no fixed Name) so content updates don't require replacement.
+  ConfigureServiceDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      DocumentFormat: YAML
+      TargetType: /
+      Content:
+        schemaVersion: '2.2'
+        description: >
+          Configure the builder-Pi runtime: udev rules for ESP32 USB access, the
+          systemd unit for the GUI (enabled + started = auto-start on boot), and
+          the CloudWatch agent to ship Pi logs. Idempotent; re-run to restart the
+          GUI or refresh the service definition.
+        mainSteps:
+          - action: aws:runShellScript
+            name: configureService
+            inputs:
+              timeoutSeconds: '600'
+              runCommand:
+                - |
+                  #!/bin/bash
+                  set -uo pipefail
+                  exec > >(tee -a /var/log/workshop-builder/configure-service.log) 2>&1
+                  echo "=== configure-service $(date -u +%FT%TZ) ==="
+
+                  INSTALL_DIR="/opt/pqc-workshop"
+                  APP_DIR="$INSTALL_DIR/builder-app"
+                  mkdir -p /var/log/workshop-builder
+                  rc=0
+
+                  REGION=$(cat /var/lib/amazon/ssm/registration 2>/dev/null \
+                      | python3 -c "import sys,json;print(json.load(sys.stdin).get('Region',''))" 2>/dev/null)
+                  [ -z "$REGION" ] && REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+
+                  # The GUI runs from the venv deploy-app builds; refuse to
+                  # point the service at a venv that isn't there.
+                  if [ ! -x "$INSTALL_DIR/venv/bin/python" ]; then
+                      echo "ERROR: $INSTALL_DIR/venv missing; run deploy-app first."
+                      exit 1
+                  fi
+
+                  echo "[1/3] udev rules for ESP32 USB access..."
+                  cat > /etc/udev/rules.d/99-esp32.rules <<'UDEV'
+                  SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", MODE="0666"
+                  SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", MODE="0666"
+                  SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", MODE="0666"
+                  SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", MODE="0666"
+                  UDEV
+                  udevadm control --reload-rules 2>/dev/null || true
+
+                  echo "      host firewall: drop inbound :8080 except on loopback..."
+                  # Defence in depth behind the GUI's 127.0.0.1 bind (security
+                  # ticket D570691687). Re-applied by the unit on every start;
+                  # the leading table + delete makes the file idempotent.
+                  mkdir -p /etc/pqc-workshop
+                  cat > /etc/pqc-workshop/gui-firewall.nft <<'NFT'
+                  table inet pqc_builder_gui
+                  delete table inet pqc_builder_gui
+                  table inet pqc_builder_gui {
+                      chain input {
+                          type filter hook input priority 0; policy accept;
+                          iif != "lo" tcp dport 8080 drop
+                      }
+                  }
+                  NFT
+                  if command -v nft >/dev/null 2>&1; then
+                      nft -f /etc/pqc-workshop/gui-firewall.nft \
+                          && echo "      nft rule active: $(nft list chain inet pqc_builder_gui input 2>/dev/null | grep -c 'dport 8080 drop') rule(s)" \
+                          || echo "      [WARN] nft rule failed to load; the loopback bind still applies"
+                  else
+                      echo "      [WARN] nft not installed (run install-base); the loopback bind still applies"
+                  fi
+
+                  echo "[2/3] systemd unit for the GUI (enable + start = auto-start)..."
+                  cat > /etc/systemd/system/pqc-builder-gui.service <<SERVICE
+                  [Unit]
+                  Description=PQC Workshop Builder-Pi GUI
+                  After=network.target
+
+                  [Service]
+                  Type=simple
+                  User=root
+                  WorkingDirectory=$APP_DIR
+                  # Backstop to the loopback bind: drop :8080 on every non-loopback
+                  # interface. '-' so a missing nft never stops the GUI.
+                  ExecStartPre=-/usr/sbin/nft -f /etc/pqc-workshop/gui-firewall.nft
+                  ExecStart=$INSTALL_DIR/venv/bin/python app.py
+                  Restart=on-failure
+                  RestartSec=5
+
+                  [Install]
+                  WantedBy=multi-user.target
+                  SERVICE
+                  # Older provisioning exported ARDUINO_CLI_CONFIG here; the Pi
+                  # no longer uses arduino-cli.
+                  rm -f /etc/profile.d/pqc-workshop.sh
+                  systemctl daemon-reload || rc=1
+                  # enable --now both enables at boot AND starts immediately, so
+                  # the GUI comes up automatically with no manual step (the whole
+                  # point of this task). --now restart semantics: if already
+                  # running, restart to pick up a refreshed app.
+                  systemctl enable pqc-builder-gui 2>&1 | tail -1 || rc=1
+                  systemctl restart pqc-builder-gui || rc=1
+                  sleep 2
+                  if systemctl is-active --quiet pqc-builder-gui; then
+                      echo "      pqc-builder-gui is active"
+                      # The GUI now runs from the venv, so remove the copies of
+                      # the app's deps that older provisioning pip-installed
+                      # system-wide. They shadow Debian's python3-urllib3 etc.
+                      # that apt's awscli needs. Only /usr/local copies are
+                      # touched; apt-owned packages are left alone.
+                      LOCK="$APP_DIR/requirements.lock.txt"
+                      if [ -f "$LOCK" ]; then
+                          # Read the location into a variable: `pip3 show | grep -q`
+                          # fails under pipefail (grep exits early, pip gets
+                          # SIGPIPE). Loop, as repeated installs can leave more
+                          # than one /usr/local copy of a package.
+                          for pkg in $(sed -n 's/^\([A-Za-z0-9._-]*\)==.*/\1/p' "$LOCK"); do
+                              for _ in 1 2 3; do
+                                  loc=$(pip3 show "$pkg" 2>/dev/null | sed -n 's/^Location: //p')
+                                  case "$loc" in
+                                      /usr/local/*)
+                                          pip3 uninstall -y --break-system-packages "$pkg" >/dev/null 2>&1 \
+                                              && echo "      removed system-wide $pkg (now in the venv)" \
+                                              || break ;;
+                                      *) break ;;
+                                  esac
+                              done
+                          done
+                      fi
+                  else
+                      echo "      [ERROR] pqc-builder-gui failed to start:"
+                      journalctl -u pqc-builder-gui --no-pager -n 30 || true
+                      rc=1
+                  fi
+
+                  echo "[3/3] CloudWatch agent (ship /var/log/workshop-builder + journal)..."
+                  if command -v amazon-cloudwatch-agent-ctl >/dev/null 2>&1 \
+                     || [ -x /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl ]; then
+                      echo "      agent already installed"
+                  else
+                      CW_ARCH=$(dpkg --print-architecture 2>/dev/null || echo arm64)
+                      case "$CW_ARCH" in
+                          arm64) CW_PKG="arm64/latest/amazon-cloudwatch-agent.deb" ;;
+                          armhf) CW_PKG="arm/latest/amazon-cloudwatch-agent.deb" ;;
+                          *)     CW_PKG="${CW_ARCH}/latest/amazon-cloudwatch-agent.deb" ;;
+                      esac
+                      CW_URL="https://amazoncloudwatch-agent-${REGION}.s3.${REGION}.amazonaws.com/debian/${CW_PKG}"
+                      if curl -fsSL "$CW_URL" -o /tmp/amazon-cloudwatch-agent.deb; then
+                          dpkg -i -E /tmp/amazon-cloudwatch-agent.deb 2>&1 | tail -2 \
+                              || echo "      [WARN] CloudWatch agent install failed (logs stay local)"
+                      else
+                          echo "      [WARN] could not download CloudWatch agent; logs stay local"
+                      fi
+                  fi
+                  CW_AGENT_DIR="/opt/aws/amazon-cloudwatch-agent/etc"
+                  if [ -d "$CW_AGENT_DIR" ] || [ -x /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl ]; then
+                      mkdir -p "$CW_AGENT_DIR" /root/.aws
+                      cat > "$CW_AGENT_DIR/common-config.toml" <<'COMMONCFG'
+                  [credentials]
+                    shared_credential_profile = "default"
+                    shared_credential_file = "/root/.aws/credentials"
+                  COMMONCFG
+                      if [ ! -f /root/.aws/config ] || ! grep -q '^\[default\]' /root/.aws/config 2>/dev/null; then
+                          printf '[default]\nregion = %s\noutput = json\n' "$REGION" > /root/.aws/config
+                      fi
+                      cat > "$CW_AGENT_DIR/builder-pi-cloudwatch.json" <<CWCONFIG
+                  {
+                    "agent": { "region": "${REGION}", "run_as_user": "root" },
+                    "logs": {
+                      "logs_collected": {
+                        "files": {
+                          "collect_list": [
+                            {
+                              "file_path": "/var/log/workshop-builder/*.log",
+                              "log_group_name": "/pqc-workshop/builder-pi",
+                              "log_stream_name": "{hostname}/workshop-builder",
+                              "retention_in_days": 14
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                  CWCONFIG
+                      /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+                          -a fetch-config -m onPremise -s \
+                          -c file:"$CW_AGENT_DIR/builder-pi-cloudwatch.json" 2>&1 | tail -3 \
+                          || echo "      [WARN] could not start CloudWatch agent; logs stay local"
+                  else
+                      echo "      [WARN] CloudWatch agent not present; Pi logs stay local"
+                  fi
+
+                  # Confirm the GUI is on loopback only. ss lists listening TCP
+                  # sockets; anything on :8080 other than 127.0.0.1 is a failure.
+                  LISTEN=$(ss -Hltn 'sport = :8080' 2>/dev/null | awk '{print $4}')
+                  echo "      GUI listening on: ${LISTEN:-<nothing yet>}"
+                  if echo "$LISTEN" | grep -v '^127\.0\.0\.1:8080$' | grep -q .; then
+                      echo "      [ERROR] GUI is listening beyond loopback: $LISTEN"
+                      rc=1
+                  fi
+                  echo "GUI: open http://127.0.0.1:8080 in the Pi's own browser (console or KVM)."
+                  if [ "$rc" -ne 0 ]; then
+                      echo "ERROR: configure-service had failures (rc=$rc); see log above."
+                      exit 1
+                  fi
+                  echo "=== configure-service OK ==="
+      Tags:
+        - Key: Workshop
+          Value: pqc-reinvent
+
+  # ─── Document 4: configure the workshop WiFi AP on the Alfa/MediaTek radio ──
+  # (re:Invent / venue only — NOT part of the default provisioning chain.)
+  #
+  # The ESP32 devices are 2.4 GHz-only and join the SSID baked into their
+  # firmware (/pqc-workshop/wifi/ssid). At a venue with no usable WiFi the
+  # Builder-Pi becomes that AP: a USB MediaTek adapter (Alfa AWUS036ACM /
+  # AC1300, mt76x2u driver) runs a NetworkManager `shared`-mode 2.4 GHz AP and
+  # NATs the ESP32 subnet up through the Pi's onboard uplink (wlan0).
+  #
+  # This document exists because building the AP by hand from the runbook is
+  # error-prone (mistyped PSK -> 4WAY_HANDSHAKE_TIMEOUT; the AP profile pinned to
+  # the wrong interface; the MediaTek radio's self-managed regulatory domain left
+  # UNSET so a 2.4 GHz AP silently refuses to start with the misleading
+  # "Wi-Fi network could not be found"). It fixes all three by construction:
+  #   • DETECTS the AP radio by DRIVER (mt76*) + AP capability, not by the
+  #     fragile `wlan1` name (USB adapters don't get a stable ifname across
+  #     reboots) — and never picks the onboard uplink radio.
+  #   • SETS the regulatory domain (default GB; override via
+  #     /pqc-workshop/wifi/regDomain) and bounces the radio so the self-managed
+  #     MediaTek driver actually adopts it — the real root cause of the AP
+  #     refusing to come up.
+  #   • PULLS SSID + PSK from SSM (the single source of truth the firmware was
+  #     built against) so the AP PSK always matches the devices — no hand typing.
+  # Idempotent: re-running rebuilds the profile from SSM and brings it up, so a
+  # PSK/SSID change or a failed attempt is fixed by simply re-running.
+  ConfigureWifiApDocument:
+    Type: AWS::SSM::Document
+    Properties:
+      DocumentType: Command
+      DocumentFormat: YAML
+      TargetType: /
+      Content:
+        schemaVersion: '2.2'
+        description: >
+          (Venue only) Bring up the workshop 2.4 GHz WiFi AP on the Builder-Pi's
+          USB MediaTek adapter using NetworkManager shared mode. Auto-detects the
+          AP-capable radio by driver, fixes the regulatory domain, and builds the
+          AP from the SSID/PSK in SSM Parameter Store. Idempotent.
+        parameters:
+          RegDomain:
+            type: String
+            description: >
+              ISO country code for the WiFi regulatory domain (e.g. GB, US).
+              Leave empty to resolve from SSM (/pqc-workshop/wifi/regDomain),
+              falling back to GB. Setting this is what lets the self-managed
+              MediaTek radio start a 2.4 GHz AP.
+            default: ''
+          Channel:
+            type: String
+            description: >
+              2.4 GHz channel for the AP (1/6/11 are the non-overlapping
+              choices; stay within 1-11, the US range). Default 11: in testing,
+              a home router on channel 4 overlapped channel 6 and drove the
+              retry rate to devices to 78%, versus 17% on channel 11. Use 0 to
+              let the driver auto-select. If two AP Pis run in the same room,
+              give them different channels (e.g. 1 and 11).
+            default: '11'
+        mainSteps:
+          - action: aws:runShellScript
+            name: configureWifiAp
+            inputs:
+              timeoutSeconds: '600'
+              runCommand:
+                - |
+                  #!/bin/bash
+                  # No `set -e`: run every step, log it, and fail loudly at the
+                  # end with a clear rc rather than dying silently mid-script.
+                  set -uo pipefail
+                  exec > >(tee -a /var/log/workshop-builder/configure-wifi-ap.log) 2>&1
+                  mkdir -p /var/log/workshop-builder
+                  echo "=== configure-wifi-ap $(date -u +%FT%TZ) ==="
+                  rc=0
+
+                  # Region: from the SSM registration, else configured, else us-east-1.
+                  REGION=$(cat /var/lib/amazon/ssm/registration 2>/dev/null \
+                      | python3 -c "import sys,json;print(json.load(sys.stdin).get('Region',''))" 2>/dev/null)
+                  [ -z "$REGION" ] && REGION="${AWS_DEFAULT_REGION:-us-east-1}"
+                  export AWS_DEFAULT_REGION="$REGION"
+                  ssm_param() { aws ssm get-parameter --name "$1" ${2:+--with-decryption} \
+                      --query 'Parameter.Value' --output text --region "$REGION" 2>/dev/null; }
+
+                  # ── 1. Pull SSID + PSK from SSM (single source of truth) ──────
+                  echo "[1/6] Resolving SSID/PSK from SSM..."
+                  WIFI_SSID=$(ssm_param /pqc-workshop/wifi/ssid)
+                  WIFI_PSK=$(ssm_param /pqc-workshop/wifi/password with-decryption)
+                  if [ -z "$WIFI_SSID" ] || [ "$WIFI_SSID" = "None" ]; then
+                      echo "ERROR: /pqc-workshop/wifi/ssid not found in SSM (region $REGION)."
+                      echo "       Is the workshop deployed in this account/region?"
+                      exit 1
+                  fi
+                  if [ -z "$WIFI_PSK" ] || [ "$WIFI_PSK" = "None" ]; then
+                      echo "ERROR: /pqc-workshop/wifi/password not found/decryptable in SSM."
+                      exit 1
+                  fi
+                  if [ "${#WIFI_PSK}" -lt 8 ] || [ "${#WIFI_PSK}" -gt 63 ]; then
+                      echo "ERROR: WPA2 PSK must be 8-63 chars (got ${#WIFI_PSK}). Refusing to build AP."
+                      exit 1
+                  fi
+                  echo "      AP SSID: $WIFI_SSID   (PSK: ${#WIFI_PSK} chars, hidden)"
+
+                  # ── 2. Regulatory domain (the real fix for MediaTek self-managed radios) ─
+                  REG="{{ RegDomain }}"
+                  [ -z "$REG" ] && REG=$(ssm_param /pqc-workshop/wifi/regDomain)
+                  [ -z "$REG" ] || [ "$REG" = "None" ] && REG="GB"
+                  echo "[2/6] Setting regulatory domain to $REG..."
+                  # Persist it (survives reboot) and apply it now.
+                  if command -v raspi-config >/dev/null 2>&1; then
+                      raspi-config nonint do_wifi_country "$REG" 2>/dev/null || true
+                  fi
+                  if [ -w /etc/default/crda ] || [ ! -e /etc/default/crda ]; then
+                      echo "REGDOMAIN=$REG" > /etc/default/crda 2>/dev/null || true
+                  fi
+                  iw reg set "$REG" 2>/dev/null || true
+                  sleep 1
+                  echo "      $(iw reg get 2>/dev/null | grep -m1 '^country' || echo 'reg domain unknown')"
+
+                  # ── 3. Detect the AP-capable USB radio by DRIVER, not by name ──
+                  # Pick the wlanN whose driver is a MediaTek mt76* (the Alfa /
+                  # AC1300) AND which advertises AP mode. Never the onboard uplink.
+                  echo "[3/6] Detecting the AP-capable MediaTek radio..."
+                  AP_IFACE=""
+                  for dev in /sys/class/net/wlan*; do
+                      [ -e "$dev" ] || continue
+                      IFACE=$(basename "$dev")
+                      DRV=$(basename "$(readlink -f "$dev/device/driver" 2>/dev/null)" 2>/dev/null)
+                      # phy index for this iface, to query supported modes
+                      PHY=$(cat "/sys/class/net/$IFACE/phy80211/name" 2>/dev/null)
+                      MODES=""
+                      [ -n "$PHY" ] && MODES=$(iw phy "$PHY" info 2>/dev/null \
+                          | awk '/Supported interface modes/{f=1;next}/^\t[A-Za-z]/{f=0}f' )
+                      echo "      $IFACE: driver=${DRV:-?} phy=${PHY:-?} ap=$(echo "$MODES" | grep -qw AP && echo yes || echo no)"
+                      # Prefer a MediaTek (mt76*) radio that supports AP mode.
+                      if echo "${DRV:-}" | grep -qi 'mt76' && echo "$MODES" | grep -qw AP; then
+                          AP_IFACE="$IFACE"
+                      fi
+                  done
+                  # Fallback: any AP-capable wlan that is NOT the current uplink
+                  # (the one carrying the default route / an active NM connection).
+                  if [ -z "$AP_IFACE" ]; then
+                      UPLINK=$(ip route show default 2>/dev/null | awk '/dev wlan/{for(i=1;i<=NF;i++)if($i=="dev")print $(i+1)}' | head -1)
+                      for dev in /sys/class/net/wlan*; do
+                          [ -e "$dev" ] || continue
+                          IFACE=$(basename "$dev")
+                          [ "$IFACE" = "$UPLINK" ] && continue
+                          PHY=$(cat "/sys/class/net/$IFACE/phy80211/name" 2>/dev/null)
+                          if [ -n "$PHY" ] && iw phy "$PHY" info 2>/dev/null \
+                                | awk '/Supported interface modes/{f=1;next}/^\t[A-Za-z]/{f=0}f' | grep -qw AP; then
+                              AP_IFACE="$IFACE"; break
+                          fi
+                      done
+                      [ -n "$AP_IFACE" ] && echo "      (no mt76 match; falling back to AP-capable non-uplink: $AP_IFACE)"
+                  fi
+                  if [ -z "$AP_IFACE" ]; then
+                      echo "ERROR: no AP-capable USB WiFi radio found. Is the MediaTek"
+                      echo "       adapter plugged in? (expected an mt76* driver with AP mode)"
+                      echo "       Radios seen:"; ls -1 /sys/class/net/ | grep -E '^wlan' || true
+                      exit 1
+                  fi
+                  echo "      -> using AP interface: $AP_IFACE"
+                  rfkill unblock wifi 2>/dev/null || true
+
+                  # ── 4. (Re)build the NetworkManager AP profile from SSM values ─
+                  echo "[4/6] Building the NetworkManager AP profile 'workshop-ap'..."
+                  CH="{{ Channel }}"; [ -z "$CH" ] && CH="6"
+                  # Remove any prior profile so a changed SSID/PSK/iface takes hold.
+                  nmcli -t -f NAME connection show 2>/dev/null | grep -qx workshop-ap \
+                      && nmcli connection delete workshop-ap >/dev/null 2>&1 || true
+                  nmcli connection add type wifi ifname "$AP_IFACE" con-name workshop-ap \
+                      autoconnect yes ssid "$WIFI_SSID" 2>&1 | tail -1 || rc=1
+                  nmcli connection modify workshop-ap \
+                      802-11-wireless.mode ap \
+                      802-11-wireless.band bg \
+                      802-11-wireless.channel "$CH" \
+                      ipv4.method shared \
+                      wifi-sec.key-mgmt wpa-psk \
+                      wifi-sec.psk "$WIFI_PSK" 2>&1 | tail -1 || rc=1
+
+                  # ── 5. Density + power-save drop-ins (a room full of ESP32s) ──
+                  echo "[5/6] Applying density + power-save tuning..."
+                  mkdir -p /etc/NetworkManager/dnsmasq-shared.d /etc/NetworkManager/conf.d
+                  cat > /etc/NetworkManager/dnsmasq-shared.d/iot-density.conf <<'EOF'
+                  dhcp-lease-max=150
+                  dhcp-range=10.42.0.10,10.42.0.250,2h
+                  EOF
+                  cat > /etc/NetworkManager/conf.d/default-wifi-powersave-on.conf <<'EOF'
+                  [connection]
+                  wifi.powersave = 2
+                  EOF
+
+                  # ── 6. Bring it up and verify ─────────────────────────────────
+                  echo "[6/6] Restarting NetworkManager and bringing the AP up..."
+                  systemctl restart NetworkManager 2>&1 | tail -1 || rc=1
+                  sleep 3
+                  nmcli connection up workshop-ap 2>&1 | tail -2 || rc=1
+                  sleep 2
+                  STATE=$(nmcli -g GENERAL.STATE device show "$AP_IFACE" 2>/dev/null)
+                  echo "      $AP_IFACE state: ${STATE:-unknown}"
+                  if echo "$STATE" | grep -qi connected; then
+                      echo "      ✅ AP '$WIFI_SSID' is up on $AP_IFACE (ch $CH, subnet 10.42.0.0/24)."
+                      echo "      Watch for devices: sudo iw dev $AP_IFACE station dump | grep -c Station"
+                  else
+                      echo "      [ERROR] AP did not reach 'connected'. Recent NM log:"
+                      journalctl -u NetworkManager --no-pager -n 25 2>/dev/null | tail -25 || true
+                      rc=1
+                  fi
+
+                  if [ "$rc" -ne 0 ]; then
+                      echo "ERROR: configure-wifi-ap had failures (rc=$rc); see log above."
+                      exit 1
+                  fi
+                  echo "=== configure-wifi-ap OK ==="
+      Tags:
+        - Key: Workshop
+          Value: pqc-reinvent
+
+  # ─── SSM Hybrid Activation ─────────────────────────────────────────────────
+  # Custom resource that creates the activation and stores credentials in
+  # Secrets Manager (since CloudFormation doesn't natively support
+  # ssm:CreateActivation).
+  SSMActivationFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W89
+            reason: "Function only calls public AWS APIs (SSM, Secrets Manager); no VPC resources are involved, so VPC attachment adds no value."
+          - id: W92
+            reason: "No reserved concurrency: Workshop Studio accounts reserve 890 of the 1000 account concurrency for their own curtailer function, leaving only 10 reservable, so any reservation here fails the deploy."
+      checkov:
+        skip:
+          - id: CKV_AWS_116
+            comment: "Synchronous invocation (CloudFormation custom resource); failures surface to the caller, so a dead-letter queue is not applicable."
+          - id: CKV_AWS_117
+            comment: "Function only calls public AWS APIs (SSM, Secrets Manager); no VPC resources, so VPC attachment adds no value."
+          - id: CKV_AWS_173
+            comment: "Environment variables use the AWS-managed Lambda key by default; values are non-sensitive config and no customer CMK is required for this workshop sample."
+          - id: CKV_AWS_115
+            comment: "No reserved concurrency: Workshop Studio accounts reserve 890 of the 1000 account concurrency for their own curtailer function, leaving only 10 reservable, so any reservation here fails the deploy."
+    Properties:
+      FunctionName: !Sub '${WorkshopInstanceName}-ssm-activation'
+      Description: Creates/deletes SSM hybrid activation and stores credentials
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt SSMActivationLambdaRole.Arn
+      Environment:
+        Variables:
+          THING_NAME: !Ref WorkshopInstanceName
+          IAM_ROLE_NAME: !Ref SSMManagedInstanceRole
+          REGISTRATION_LIMIT: !Ref RegistrationLimit
+          EXPIRATION_DAYS: !Ref ActivationExpirationDays
+      Code:
+        ZipFile: |
+          import boto3
+          import cfnresponse
+          import os
+          import json
+          from datetime import datetime, timedelta, timezone
+
+          def handler(event, context):
+              ssm = boto3.client('ssm')
+              sm = boto3.client('secretsmanager')
+              thing_name = os.environ['THING_NAME']
+              role_name = os.environ['IAM_ROLE_NAME']
+              reg_limit = int(os.environ['REGISTRATION_LIMIT'])
+              exp_days = int(os.environ['EXPIRATION_DAYS'])
+              secret_id = f'iot/{thing_name}/ssm-activation'
+
+              try:
+                  if event['RequestType'] in ('Create', 'Update'):
+                      # Delete old activation if updating
+                      if event['RequestType'] == 'Update':
+                          old_id = event.get('PhysicalResourceId', '')
+                          if old_id and old_id.startswith('activation-'):
+                              try:
+                                  ssm.delete_activation(ActivationId=old_id.replace('activation-', ''))
+                              except Exception:
+                                  pass
+
+                      expiration = datetime.now(timezone.utc) + timedelta(days=exp_days)
+
+                      resp = ssm.create_activation(
+                          Description=f'PQC Workshop - Raspberry Pi ({thing_name})',
+                          DefaultInstanceName=thing_name,
+                          IamRole=role_name,
+                          RegistrationLimit=reg_limit,
+                          ExpirationDate=expiration,
+                          Tags=[
+                              {'Key': 'Workshop', 'Value': 'pqc-reinvent'},
+                              {'Key': 'Thing', 'Value': thing_name}
+                          ]
+                      )
+
+                      activation_id = resp['ActivationId']
+                      activation_code = resp['ActivationCode']
+
+                      secret_value = json.dumps({
+                          'activationId': activation_id,
+                          'activationCode': activation_code,
+                          'region': os.environ['AWS_REGION'],
+                          'expirationDate': expiration.isoformat(),
+                          'registrationLimit': reg_limit,
+                          'instanceName': thing_name
+                      })
+
+                      # Create or update the secret
+                      try:
+                          sm.create_secret(
+                              Name=secret_id,
+                              Description=f'SSM hybrid activation for {thing_name}',
+                              SecretString=secret_value,
+                              Tags=[
+                                  {'Key': 'Thing', 'Value': thing_name},
+                                  {'Key': 'ManagedBy', 'Value': 'CloudFormation'},
+                                  {'Key': 'Workshop', 'Value': 'pqc-reinvent'}
+                              ]
+                          )
+                      except sm.exceptions.ResourceExistsException:
+                          sm.put_secret_value(
+                              SecretId=secret_id,
+                              SecretString=secret_value
+                          )
+
+                      physical_id = f'activation-{activation_id}'
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {
+                          'ActivationId': activation_id,
+                          'SecretName': secret_id,
+                          'ExpirationDate': expiration.isoformat()
+                      }, physicalResourceId=physical_id)
+
+                  elif event['RequestType'] == 'Delete':
+                      physical_id = event.get('PhysicalResourceId', '')
+                      if physical_id and physical_id.startswith('activation-'):
+                          act_id = physical_id.replace('activation-', '')
+                          try:
+                              ssm.delete_activation(ActivationId=act_id)
+                          except Exception:
+                              pass
+                      try:
+                          sm.delete_secret(
+                              SecretId=secret_id,
+                              ForceDeleteWithoutRecovery=True
+                          )
+                      except Exception:
+                          pass
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+
+              except Exception as e:
+                  print(f"Error: {e}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {'Error': str(e)})
+
+  SSMActivationLambdaRole:
+    Type: AWS::IAM::Role
+    # Checkov passes this role with no suppression. Why Resource "*" remains: ssm:CreateActivation and
+    # ssm:DeleteActivation have no resource type, so Resource must be *
+    # (https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html).
+    # ssm:AddTagsToResource is the tag-on-create permission for CreateActivation(Tags=...); the new activation
+    # has no ARN yet, so it is limited by Region and aws:TagKeys conditions. iam:PassRole and Secrets Manager
+    # access are scoped to specific ARNs.
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: "ssm:CreateActivation and ssm:DeleteActivation have no resource type, so Resource must be * (https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html). ssm:AddTagsToResource is the tag-on-create permission for CreateActivation(Tags=...); the new activation has no ARN yet, so it is limited by Region and aws:TagKeys conditions. iam:PassRole and Secrets Manager access are scoped to specific ARNs."
+          - id: W28
+            reason: "Workshop depends on fixed resource names referenced across stacks/scripts."
+    Properties:
+      PermissionsBoundary: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/pqc-workshop-role-boundary'
+      RoleName: !Sub '${WorkshopInstanceName}-ssm-activation-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: SSMActivationAndSecrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # ssm:CreateActivation and ssm:DeleteActivation have no resource type in
+              # the Service Authorization Reference (https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html),
+              # so they need Resource "*", limited to this Region. The Lambda never calls
+              # RemoveTagsFromResource, so it is not granted. AddTagsToResource is the
+              # tag-on-create permission for CreateActivation(Tags=...); it may only
+              # set the two tag keys the Lambda sets.
+              - Effect: Allow
+                Action:
+                  - ssm:CreateActivation
+                  - ssm:DeleteActivation
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref 'AWS::Region'
+              - Effect: Allow
+                Action:
+                  - ssm:AddTagsToResource
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref 'AWS::Region'
+                  ForAllValues:StringEquals:
+                    aws:TagKeys:
+                      - Workshop
+                      - Thing
+              - Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource: !GetAtt SSMManagedInstanceRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ssm.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:PutSecretValue
+                  - secretsmanager:TagResource
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:iot/${WorkshopInstanceName}/ssm-activation*'
+
+  SSMActivation:
+    Type: Custom::SSMActivation
+    Properties:
+      ServiceToken: !GetAtt SSMActivationFunction.Arn
+    DependsOn:
+      - SSMManagedInstanceRole
+      - SSMActivationLambdaRole
+
+Outputs:
+  SSMRoleName:
+    Description: IAM role name for SSM managed instances
+    Value: !Ref SSMManagedInstanceRole
+
+  InstallAwscliDocumentName:
+    Description: SSM document — install-base (AWS CLI, python3 + pip, curl, udev; step 1)
+    Value: !Ref InstallAwscliDocument
+
+  DeployAppDocumentName:
+    Description: SSM document — deploy the builder-Pi app (step 2)
+    Value: !Ref DeployAppDocument
+
+  ConfigureServiceDocumentName:
+    Description: SSM document — configure udev/systemd/CloudWatch, auto-start GUI (step 3)
+    Value: !Ref ConfigureServiceDocument
+
+  ConfigureWifiApDocumentName:
+    Description: >
+      SSM document — (venue only) bring up the 2.4GHz workshop WiFi AP on the
+      Pi's MediaTek USB radio. Run on demand, not part of the default chain.
+    Value: !Ref ConfigureWifiApDocument
+
+  SSMRoleArn:
+    Description: IAM role ARN for SSM managed instances
+    Value: !GetAtt SSMManagedInstanceRole.Arn
+
+  SSMActivationSecretName:
+    Description: >
+      Secrets Manager secret containing the activation ID and code.
+      Retrieve with: aws secretsmanager get-secret-value --secret-id <this-value>
+    Value: !Sub 'iot/${WorkshopInstanceName}/ssm-activation'
+
+  SSMActivationId:
+    Description: SSM Hybrid Activation ID
+    Value: !GetAtt SSMActivation.ActivationId
+
+  SSMActivationExpiration:
+    Description: When the activation expires (new registrations rejected after this)
+    Value: !GetAtt SSMActivation.ExpirationDate

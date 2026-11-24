@@ -1,0 +1,50 @@
+<mxfile host="drawio" version="21.0.0">
+  <diagram id="reg" name="Registration flow">
+    <mxGraphModel dx="1400" dy="700" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1300" pageHeight="620" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+
+        <mxCell id="title" value="How a device gets registered" style="text;html=1;fontSize=26;fontStyle=1;fontFamily=Comic Sans MS;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="350" y="10" width="560" height="40" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="s1" value="&lt;b&gt;1&lt;/b&gt;&lt;br&gt;The operator clicks&lt;br&gt;&amp;quot;Register &amp;amp; Flash&amp;quot;&lt;br&gt;&lt;i&gt;(on the Pi)&lt;/i&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5f5d5;strokeColor=#2e7d32;strokeWidth=3;fontSize=15;fontFamily=Comic Sans MS;" vertex="1" parent="1">
+          <mxGeometry x="20" y="250" width="170" height="110" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="s2" value="&lt;b&gt;2&lt;/b&gt;&lt;br&gt;The request goes to&lt;br&gt;API Gateway&lt;br&gt;&lt;i&gt;/register&lt;/i&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe9c7;strokeColor=#e67e22;strokeWidth=3;fontSize=15;fontFamily=Comic Sans MS;" vertex="1" parent="1">
+          <mxGeometry x="250" y="250" width="170" height="110" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="lam" value="&lt;b&gt;3&lt;/b&gt; &amp;nbsp;ONE Lambda function&lt;br&gt;&lt;i&gt;device-registrar&lt;/i&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e3f0ff;strokeColor=#1565c0;strokeWidth=4;fontSize=17;fontFamily=Comic Sans MS;verticalAlign=top;align=center;spacingTop=8;" vertex="1" parent="1">
+          <mxGeometry x="470" y="95" width="270" height="420" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="a" value="Create the IoT Thing&lt;br&gt;+ its policy" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#1565c0;strokeWidth=2;fontSize=14;fontFamily=Comic Sans MS;" vertex="1" parent="1">
+          <mxGeometry x="505" y="170" width="200" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="b" value="Save the device&lt;br&gt;in the registry" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#1565c0;strokeWidth=2;fontSize=14;fontFamily=Comic Sans MS;" vertex="1" parent="1">
+          <mxGeometry x="505" y="275" width="200" height="60" as="geometry"/>
+        </mxCell>
+        <mxCell id="c" value="Start the identity job&lt;br&gt;&lt;i&gt;(makes the device&#39;s&lt;br&gt;keys + certificates)&lt;/i&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#1565c0;strokeWidth=2;fontSize=14;fontFamily=Comic Sans MS;" vertex="1" parent="1">
+          <mxGeometry x="505" y="380" width="200" height="80" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="s4" value="&lt;b&gt;4&lt;/b&gt;&lt;br&gt;The Pi waits until&lt;br&gt;the certificates&lt;br&gt;are ready" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5f5d5;strokeColor=#2e7d32;strokeWidth=3;fontSize=15;fontFamily=Comic Sans MS;" vertex="1" parent="1">
+          <mxGeometry x="800" y="245" width="190" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="s5" value="&lt;b&gt;5&lt;/b&gt;&lt;br&gt;The Pi flashes the board:&lt;br&gt;the same classical firmware&lt;br&gt;for everyone, plus this&lt;br&gt;device&#39;s own certificates" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5f5d5;strokeColor=#2e7d32;strokeWidth=3;fontSize=15;fontFamily=Comic Sans MS;" vertex="1" parent="1">
+          <mxGeometry x="1050" y="235" width="230" height="140" as="geometry"/>
+        </mxCell>
+
+        <mxCell id="e1" style="endArrow=block;endFill=1;strokeWidth=4;html=1;strokeColor=#444444;" edge="1" parent="1" source="s1" target="s2"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e2" style="endArrow=block;endFill=1;strokeWidth=4;html=1;strokeColor=#444444;" edge="1" parent="1" source="s2" target="lam"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="ea" style="endArrow=block;endFill=1;strokeWidth=3;html=1;strokeColor=#1565c0;" edge="1" parent="1" source="a" target="b"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="eb" style="endArrow=block;endFill=1;strokeWidth=3;html=1;strokeColor=#1565c0;" edge="1" parent="1" source="b" target="c"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e3" style="endArrow=block;endFill=1;strokeWidth=4;html=1;strokeColor=#444444;" edge="1" parent="1" source="lam" target="s4"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e4" style="endArrow=block;endFill=1;strokeWidth=4;html=1;strokeColor=#444444;" edge="1" parent="1" source="s4" target="s5"><mxGeometry relative="1" as="geometry"/></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
